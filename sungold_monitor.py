@@ -1278,6 +1278,10 @@ LOGIN_HTML = """<!doctype html>
   input { font: inherit; color: inherit; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15);
     border-radius: 10px; padding: 0.65rem; }
   button { border: 0; border-radius: 999px; padding: 0.7rem; font: inherit; font-weight: 600; background: #d4a017; color: #1a1404; }
+  .pw { position: relative; display: grid; }
+  .pw input { padding-right: 4.2rem; }
+  .pw .eye { position: absolute; right: 0.4rem; top: 50%; transform: translateY(-50%); padding: 0.3rem 0.7rem;
+    font-size: 0.8rem; font-weight: 500; background: transparent; color: #f0d78c; border: 1px solid rgba(212,160,23,0.5); }
   #msg { color: #ff8d8d; font-size: 0.85rem; min-height: 1em; }
   h1 svg { width: 1.15em; height: 1.15em; vertical-align: -0.14em; margin-right: 0.15em; }
 </style>
@@ -1287,7 +1291,12 @@ LOGIN_HTML = """<!doctype html>
 <form method="post" action="/login">
   <h1><svg aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
   <input type="text" name="username" autocomplete="username" value="shed" aria-label="Name" hidden>
-  <input type="password" id="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
+  <!-- No autofocus: focusing the field on load makes iOS launch the password
+       manager before the page has even drawn, which feels like a hang. -->
+  <div class="pw">
+    <input type="password" id="password" name="password" placeholder="Password" autocomplete="current-password" required>
+    <button type="button" class="eye" onclick="var p=document.getElementById('password'); p.type = p.type === 'password' ? 'text' : 'password'; this.textContent = p.type === 'password' ? 'show' : 'hide'">show</button>
+  </div>
   <button type="submit">Log in</button>
   <div id="msg"><!--MSG--></div>
 </form>

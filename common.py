@@ -380,7 +380,7 @@ def apply_config_update(config: dict[str, Any], data: dict[str, Any]) -> dict[st
 # Salted PBKDF2 hash in auth.json. Sessions are signed cookies, so they survive
 # a restart, and changing the password logs everyone out.
 
-SESSION_DAYS = 30
+SESSION_DAYS = 365  # a device stays logged in for a year; Log out ends it early
 
 _auth_cache: tuple[int, Any] = (-1, None)
 

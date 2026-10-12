@@ -29,7 +29,7 @@ DEST=$BOOT/solar_tesla_charger
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/app" "$STAGE/run"
-cp -r ./*.py ./*.sh ./*.txt ./*.md config.example.json live_watts.example.json "$STAGE/app/"
+cp -r ./*.py ./*.sh ./*.txt ./*.md config.example.json live_watts.example.json icons "$STAGE/app/"
 # Your config.json (VIN, token) if you have one, otherwise the template.
 cp "$([ -f config.json ] && echo config.json || echo config.example.json)" "$STAGE/app/config.json"
 rm -f "$STAGE/app/hotspot.txt" "$STAGE/app/weekly_report.txt"

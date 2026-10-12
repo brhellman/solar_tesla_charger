@@ -31,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -511,8 +512,12 @@ HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Shed solar">
+<meta name="theme-color" content="#0c2340">
 <title>Shed Solar</title>
-<link rel="icon" href="data:,">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {
     --ink: #e8eef8; --muted: #93a4c3; --blue-deep: #0c2340;
@@ -1245,8 +1250,13 @@ tick(); setInterval(tick, 5000);
 LOGIN_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Shed solar">
+<meta name="theme-color" content="#0c2340">
 <title>Shed Solar</title>
-<link rel="icon" href="data:,">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root { color-scheme: dark; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px;
@@ -1264,21 +1274,15 @@ LOGIN_HTML = """<!doctype html>
   h1 svg { width: 1.15em; height: 1.15em; vertical-align: -0.14em; margin-right: 0.15em; }
 </style>
 <!--ICONS-->
-<form onsubmit="login(event)">
+<!-- A plain HTML form, posted the ordinary way: that is what Safari, Bitwarden
+     and the other password managers look for when they offer to fill or save. -->
+<form method="post" action="/login">
   <h1><svg aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
-  <input type="password" id="pw" placeholder="Password" autocomplete="current-password" autofocus>
+  <input type="text" name="username" autocomplete="username" value="shed" aria-label="Name" hidden>
+  <input type="password" id="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
   <button type="submit">Log in</button>
-  <div id="msg"></div>
+  <div id="msg"><!--MSG--></div>
 </form>
-<script>
-async function login(ev) {
-  ev.preventDefault();
-  const r = await fetch('/login', {method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({password: document.getElementById('pw').value})});
-  if (r.ok) location.href = '/';
-  else document.getElementById('msg').textContent = 'Wrong password.';
-}
-</script>
 """
 
 # Icons used by both pages, as SVG symbols: a happy sun and a solar panel on a post.
@@ -1299,6 +1303,22 @@ ICONS = """<svg width="0" height="0" style="position:absolute" aria-hidden="true
 </svg>"""
 HTML = HTML.replace("<!--ICONS-->", ICONS)
 LOGIN_HTML = LOGIN_HTML.replace("<!--ICONS-->", ICONS)
+
+# Home Screen web app: manifest and icons. Served without login so Safari can
+# fetch them when the app is added, and so the tab icon shows on the login page.
+ICON_DIR = Path(__file__).resolve().parent / "icons"
+MANIFEST = json.dumps({
+    "name": "Shed solar", "short_name": "Shed solar", "start_url": "/", "scope": "/", "display": "standalone",
+    "background_color": "#0c2340", "theme_color": "#0c2340",
+    "icons": [{"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
+              {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+              {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
+}).encode()
+STATIC = {  # url -> (file in icons/, content type)
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+}
 
 COOKIE = "solar_session"
 LOGIN_LOCK = threading.Lock()  # one guess at a time, one second per wrong guess
@@ -1344,7 +1364,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
         if path == "/login":
-            self._send(LOGIN_HTML.encode(), "text/html; charset=utf-8")
+            msg = "Wrong password." if "wrong=1" in self.path else ""
+            self._send(LOGIN_HTML.replace("<!--MSG-->", msg).encode(), "text/html; charset=utf-8")
+        elif path == "/manifest.webmanifest":
+            self._send(MANIFEST, "application/manifest+json", headers={"Cache-Control": "max-age=86400"})
+        elif path in STATIC:
+            name, content_type = STATIC[path]
+            try:
+                self._send((ICON_DIR / name).read_bytes(), content_type, headers={"Cache-Control": "max-age=86400"})
+            except OSError:
+                self._json({"error": "not found"}, 404)
         elif not self._authed():
             if path.startswith("/api/"):
                 self._json({"error": "login needed"}, 401)
@@ -1396,30 +1425,48 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": "not found"}, 404)
 
+    def _login(self, password: str, form: bool) -> None:
+        """Check the password and set the session cookie. The form posts land
+        here from the login page and get a redirect; JSON callers get JSON."""
+        with LOGIN_LOCK:
+            ok = check_password(password)
+            if not ok:
+                time.sleep(1)
+        if form:
+            if ok:
+                self._send(b"", "text/plain", 303, {"Location": "/", **self._cookie(make_session(), SESSION_DAYS * 86400)})
+            else:
+                self._send(b"", "text/plain", 303, {"Location": "/login?wrong=1"})
+        elif ok:
+            self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
+        else:
+            self._json({"error": "wrong password"}, 403)
+
     def do_POST(self) -> None:  # noqa: N802
-        # Requiring JSON forces a CORS preflight, so another web page in your
-        # browser cannot quietly change settings here.
-        if not self.headers.get("Content-Type", "").startswith("application/json"):
-            self._json({"error": "JSON only"}, 415)
-            return
+        path = self.path.split("?", 1)[0]
+        content_type = self.headers.get("Content-Type", "")
         try:
             length = int(self.headers.get("Content-Length") or 0)
             if not 0 <= length <= 10_000:
                 self._json({"error": "too large"}, 413)
                 return
+            # The login page is an ordinary form, so password managers can
+            # fill and save it. Logging in is the one thing a cross-site form
+            # post may do here, and it gains the other site nothing.
+            if path == "/login" and content_type.startswith("application/x-www-form-urlencoded"):
+                fields = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8", errors="replace"))
+                self._login((fields.get("password") or [""])[0], form=True)
+                return
+            # Everything else requires JSON, which forces a CORS preflight, so
+            # another web page in your browser cannot quietly change settings.
+            if not content_type.startswith("application/json"):
+                self._json({"error": "JSON only"}, 415)
+                return
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("expected a JSON object")
-            path = self.path.split("?", 1)[0]
             if path == "/login":
-                with LOGIN_LOCK:
-                    ok = check_password(str(body.get("password", "")))
-                    if not ok:
-                        time.sleep(1)
-                if ok:
-                    self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
-                else:
-                    self._json({"error": "wrong password"}, 403)
+                self._login(str(body.get("password", "")), form=False)
             elif path == "/logout":
                 self._json({"ok": True}, headers=self._cookie("", 0))
             elif not self._authed():

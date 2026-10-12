@@ -516,7 +516,9 @@ HTML = """<!doctype html>
 <meta name="theme-color" content="#0c2340">
 <title>Shed Solar</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
+<link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root {
@@ -1259,7 +1261,9 @@ LOGIN_HTML = """<!doctype html>
 <meta name="theme-color" content="#0c2340">
 <title>Shed Solar</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
+<link rel="icon" href="/icon.svg" type="image/svg+xml" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
   :root { color-scheme: dark; }
@@ -1322,6 +1326,9 @@ STATIC = {  # url -> (file in icons/, content type)
     "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
     "/icon-512.png": ("icon-512.png", "image/png"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/favicon-32.png": ("favicon-32.png", "image/png"),
+    "/favicon-64.png": ("favicon-64.png", "image/png"),
+    "/favicon.ico": ("favicon-64.png", "image/png"),  # browsers ask for this on their own when bookmarking
 }
 
 COOKIE = "solar_session"

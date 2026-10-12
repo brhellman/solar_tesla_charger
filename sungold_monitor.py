@@ -207,7 +207,7 @@ class SrneInverter:
         temps: tuple[int, ...] = ()
         if time.monotonic() >= self.temps_retry_at:
             try:
-                temps = self.read(0x0220, 4)
+                temps = self.read(0x0220, 3)
             except ModbusError:
                 self.temps_retry_at = time.monotonic() + 600
         return parse_srne(a, machine, b, l2, self.pv2_supported, temps)
@@ -226,7 +226,8 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
     b: 0x0212.. bus V*10, grid V*10, A*10, Hz*100, out V*10, A*10, Hz*100,
        load A*10, -, load W, load VA, -, mains charge A*10, load %
     l2: 0x022A.. grid V L2, -, out V L2, -, out A L2, -, load A L2, -, load W L2, -, load VA L2, -, load % L2
-    temps: 0x0220.. DC-DC, DC-AC, transformer, ambient, 0.1 C signed (empty when not answered)
+    temps: 0x0220.. DC-DC, DC-AC, transformer module temperatures, 0.1 C signed (empty when not
+           answered). 0x0223 is documented as ambient but this firmware reports a constant 120.0 there.
     """
     soc = a[0] & 0xFF
     batt_v = a[1] * 0.1
@@ -268,9 +269,9 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
     else:
         charge_amps, discharge_amps = 0.0, abs(batt_a)
     pv_w = pv1_w + (pv2_w or 0.0)
-    degrees = [round(_signed(t) * 0.1, 1) for t in temps[:4]]
+    degrees = [round(_signed(t) * 0.1, 1) for t in temps[:3]]
     degrees = [d if -40 <= d <= 150 else None for d in degrees]
-    modules = [d for d in degrees[:3] if d is not None]
+    modules = [d for d in degrees if d is not None]
     return {
         "pv_watts": max(0.0, pv_w),
         "pv1_watts": max(0.0, pv1_w),
@@ -297,8 +298,7 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
         "charge_watts": charge_w,
         "load_l1_watts": float(b[9]),
         "load_l2_watts": float(l2[8]) if len(l2) >= 13 else None,
-        "inverter_temp_c": max(modules) if modules else None,
-        "ambient_c": degrees[3] if len(degrees) == 4 else None,
+        "inverter_temp_c": max(modules) if modules else None,  # hottest module
         "temps_c": degrees,
         "time": datetime.now().isoformat(timespec="seconds"),
         "time_epoch": time.time(),
@@ -843,7 +843,7 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k" id="tbl-title">Days</div>
       <div style="overflow-x:auto; margin-top:0.5rem"><table id="days"><thead><tr>
-        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Max &deg;C</th><th class="r wide">No data h</th>
+        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Inv &deg;C</th><th class="r wide">No data h</th>
       </tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
@@ -1139,7 +1139,7 @@ async function loadStats() {
   ).join('') || '<tr><td colspan="13">No days yet.</td></tr>';
   const why = Object.entries(h.hours_labels).map(([k, label]) => cell(label, hrs(t[k]) + ' h'));
   why.push(cell('charging', hrs(t.car_hours) + ' h'), cell('hours recorded', hrs(t.hours_recorded) + ' h'));
-  if (t.temp_max != null) why.push(cell('inverter max', t.temp_max + ' \u00b0C' + (t.ambient_max != null ? ', ambient ' + t.ambient_min + '..' + t.ambient_max + ' \u00b0C' : '')));
+  if (t.temp_max != null) why.push(cell('inverter hottest module', t.temp_max + ' \u00b0C'));
   $('why').innerHTML = t.days ? why.join('') : '<div class="hint">Nothing yet.</div>';
   const sess = h.sessions || [];
   $('sess-title').textContent = 'Charging sessions, ' + label + (sess.length ? ' (' + sess.length + (sess.length >= 60 ? '+' : '') + ')' : '');

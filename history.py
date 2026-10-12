@@ -78,7 +78,7 @@ ADDED_COLUMNS = (
     ("load_w_max", "REAL"),
     ("grid_v", "REAL"),           # average grid voltage (0 = grid down)
     ("temp_c", "REAL"),           # hottest inverter module, max in the slot
-    ("ambient_c", "REAL"),        # inverter's ambient sensor, average
+    ("ambient_c", "REAL"),        # reserved; the SRNE ambient register reads a constant, so this stays NULL
     ("nodata_secs", "REAL"),      # charger had no fresh inverter data, or was not running
     ("hard_secs", "REAL"),        # hard stop condition (grid in use, battery floor)
     ("paused_secs", "REAL"),      # paused from the dashboard or DISABLED file
@@ -492,7 +492,7 @@ def report(count: int = 7, sun_min_watts: float = 200) -> str:
         f"  from battery (est): {t.get('car_from_batt_kwh', 0):.2f} kWh",
         f"Battery in / out:     {t.get('batt_in_kwh', 0):.2f} / {t.get('batt_out_kwh', 0):.2f} kWh   lowest SOC {t.get('soc_min')}%",
         f"Grid import:          {t.get('grid_kwh', 0):.3f} kWh over {t.get('grid_hours', 0):.1f} h   (target 0)",
-        f"Inverter max temp:    {t.get('temp_max') if t.get('temp_max') is not None else '?'} C   ambient {t.get('ambient_min')}..{t.get('ambient_max')} C",
+        f"Inverter max temp:    {t.get('temp_max') if t.get('temp_max') is not None else '?'} C",
         "Hours not charging because:",
     ]
     lines += [f"  {label:36} {t.get(key, 0):6.1f} h" for key, label in HOURS_LABELS.items()]

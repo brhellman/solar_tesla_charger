@@ -625,7 +625,7 @@ class Controller:
             note = "zero ok" if proc.returncode == 0 else f"zero offline: {(proc.stderr.strip().splitlines() or ['ssh failed'])[-1][:120]}"
         except (OSError, subprocess.SubprocessError) as exc:
             note = f"zero offline: {exc}"[:150]
-        if note != state.car_note and (note == "zero ok") != (state.car_note.startswith("zero ok")):
+        if state.car_note and note != state.car_note and (note == "zero ok") != (state.car_note.startswith("zero ok")):
             log(f"pi zero link: {note}")
             self.event("car", f"pi zero link: {note}", action="zero")
         state.car_note = note

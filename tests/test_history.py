@@ -29,7 +29,7 @@ def reading(pv: float, soc: float = 60, load: float = 100, temp: float | None = 
     return {"pv1_watts": pv * 0.4, "pv2_watts": pv * 0.6, "pv_watts": pv, "battery_soc": soc, "battery_volts": 52.4,
             "load_watts": load, "grid_import_watts": 0, "grid_active": False, "inverter_mode": "B", "grid_voltage": 121.0,
             "battery_charge_amps": 5, "battery_discharge_amps": 0, "pv1_voltage": 150, "pv2_voltage": 160,
-            "inverter_temp_c": temp, "ambient_c": 23.0}
+            "inverter_temp_c": temp}
 
 
 def status(now: float, tag: str, charging: bool = False, amps: int = 0, policy_ok: bool = True) -> dict:
@@ -54,7 +54,7 @@ def test_samples_and_days() -> None:
         first, second, third = conn.execute("SELECT * FROM samples ORDER BY t").fetchall()
     assert abs(first["car_wh"] - 7 * CONFIG["tesla"]["charge_voltage"] * 290 / 3600) < 0.1
     assert first["car_secs"] == 290 and first["battery_mode"] == "reserve" and first["car_soc"] == 55
-    assert first["temp_c"] == 41.5 and first["ambient_c"] == 23.0 and first["grid_v"] == 121.0
+    assert first["temp_c"] == 41.5 and first["ambient_c"] is None and first["grid_v"] == 121.0
     assert second["batt_blocked_secs"] == 300 and second["low_secs"] == 300 and second["car_secs"] == 0
     assert third["nodata_secs"] == 300 and third["car_secs"] == 0 and third["temp_c"] is None, dict(third)
     day = history.days(0)
@@ -98,13 +98,13 @@ def test_srne_temperatures() -> None:
 
     a = (62, 524, 0xFFF6, 0, 0, 0, 0, 1500, 20, 300, 0, 2, 0, 0, 300, 1600, 30, 480)
     b = (4000, 1210, 0, 6000, 1200, 50, 6000, 50, 0, 600, 650, 0, 0, 10)
-    st = m.parse_srne(a, 3, b, (), True, (415, 388, 300, 231))
-    assert st["inverter_temp_c"] == 41.5 and st["ambient_c"] == 23.1 and st["pv_watts"] == 780
-    st = m.parse_srne(a, 3, b, (), True, (415, 388, 300, 0xFFCE))  # -5.0 C ambient, signed
-    assert st["ambient_c"] == -5.0
+    st = m.parse_srne(a, 3, b, (), True, (415, 388, 300))
+    assert st["inverter_temp_c"] == 41.5 and st["temps_c"] == [41.5, 38.8, 30.0] and st["pv_watts"] == 780
+    st = m.parse_srne(a, 3, b, (), True, (0xFFCE, 388, 300))  # -5.0 C, signed
+    assert st["temps_c"][0] == -5.0
     st = m.parse_srne(a, 3, b, (), True, ())
-    assert st["inverter_temp_c"] is None and st["ambient_c"] is None
-    st = m.parse_srne(a, 3, b, (), True, (9000, 388, 300, 231))  # junk register ignored
+    assert st["inverter_temp_c"] is None and st["temps_c"] == []
+    st = m.parse_srne(a, 3, b, (), True, (9000, 388, 300))  # junk register ignored
     assert st["inverter_temp_c"] == 38.8
 
 

@@ -1,15 +1,28 @@
 """Long-term history: one SQLite file, history.db, next to config.json.
 
-sungold_monitor.py feeds every inverter reading in and one row per 5 minutes
-is written (gentle on the SD card). Watt-hours are integrated from the real
-readings, not from averages, so a day's PV total is right even with clouds.
-Both PV inputs are kept apart. Days and months are summed from the rows when
-asked. The dashboard's Stats tab, the CSV downloads and charger.py --report
-all read from here. The car charges fine without this file; it is for you.
+Two tables, both kept forever (about 20 MB a year):
 
-Writers: one connection in the reader thread. Readers: a fresh short-lived
-connection per request (WAL mode lets them overlap). A copy, history.db.bak,
-is refreshed once a day so a corrupt card loses at most a day.
+samples  one row per 5 minutes, written by sungold_monitor.py from every
+         inverter reading. Watt-hours are integrated from the real readings,
+         not from averages, so a day's PV total is right even with clouds.
+         Both PV inputs are kept apart. Each row also says what the charger
+         was doing in that slot (charging, no data, hard stop, paused, car
+         unplugged, sun too low, battery policy blocking) and the policy in
+         force, so a slow week can be explained months later.
+events   things that happened: every car command and its result, hard stops
+         and recoveries, settings and config changes (old -> new), service
+         starts and stops, reader port changes, and a configuration snapshot
+         at every charger start and once a day. Charging sessions are built
+         from the start/stop commands.
+
+Days and months are summed from the rows when asked. The dashboard's Stats
+tab, the CSV downloads, charger.py --report and `python3 history.py` all read
+from here. The car charges fine without this file; it is for you.
+
+Writers: the reader thread holds one connection for samples; events are
+written through short connections by whichever process has something to say
+(WAL mode lets them overlap). A copy, history.db.bak, is refreshed once a day
+so a corrupt card loses at most a day.
 """
 
 from __future__ import annotations
@@ -18,13 +31,14 @@ import csv
 import io
 import json
 import sqlite3
+import sys
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from common import ENERGY_PATH, HERE
+from common import ENERGY_PATH, HERE, config_payload, load_settings
 
 DB_PATH = HERE / "history.db"
 BACKUP_PATH = HERE / "history.db.bak"
@@ -44,9 +58,41 @@ CREATE TABLE IF NOT EXISTS samples (
   mode TEXT
 );
 CREATE INDEX IF NOT EXISTS samples_day ON samples(day);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  t REAL NOT NULL,                -- epoch seconds
+  day TEXT NOT NULL,
+  source TEXT NOT NULL,           -- charger | reader | dashboard
+  kind TEXT NOT NULL,             -- command | situation | settings | config | service | port | snapshot | car
+  detail TEXT NOT NULL,           -- one human line
+  data TEXT                       -- JSON with the numbers behind it
+);
+CREATE INDEX IF NOT EXISTS events_day ON events(day);
 """
 
+# Columns added after the first release; ALTER TABLE on open so old files keep working.
+ADDED_COLUMNS = (
+    ("battery_mode", "TEXT"),     # policy in force for most of the slot
+    ("car_soc", "REAL"),          # last car SOC the charger knew in the slot
+    ("car_limit", "INTEGER"),
+    ("load_w_max", "REAL"),
+    ("grid_v", "REAL"),           # average grid voltage (0 = grid down)
+    ("temp_c", "REAL"),           # hottest inverter module, max in the slot
+    ("ambient_c", "REAL"),        # inverter's ambient sensor, average
+    ("nodata_secs", "REAL"),      # charger had no fresh inverter data, or was not running
+    ("hard_secs", "REAL"),        # hard stop condition (grid in use, battery floor)
+    ("paused_secs", "REAL"),      # paused from the dashboard or DISABLED file
+    ("car_off_secs", "REAL"),     # car unplugged or at its limit
+    ("low_secs", "REAL"),         # not charging: not enough sun to start
+    ("batt_blocked_secs", "REAL"),  # battery policy refused to assist (SOC low or sun down)
+)
+
 WH_KEYS = ("pv1_wh", "pv2_wh", "pv_wh", "load_wh", "grid_wh", "batt_in_wh", "batt_out_wh", "car_wh", "car_from_batt_wh")
+SECS_KEYS = ("grid_secs", "car_secs", "nodata_secs", "hard_secs", "paused_secs", "car_off_secs", "low_secs", "batt_blocked_secs")
+HOURS_LABELS = {
+    "nodata_hours": "no inverter data", "hard_hours": "hard stop (grid or battery floor)", "paused_hours": "paused",
+    "car_off_hours": "car unplugged or full", "low_hours": "not enough sun", "batt_blocked_hours": "battery policy blocking",
+}
 
 
 def _connect(readonly: bool = False) -> sqlite3.Connection:
@@ -57,8 +103,46 @@ def _connect(readonly: bool = False) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(SCHEMA)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(samples)")}
+        for name, kind in ADDED_COLUMNS:
+            if name not in have:
+                conn.execute(f"ALTER TABLE samples ADD COLUMN {name} {kind}")
+        conn.commit()
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# ---------------------------------------------------------------- events
+
+
+def event(source: str, kind: str, detail: str, data: dict[str, Any] | None = None) -> None:
+    """Record one thing that happened. Never raises: history must not stop the charger."""
+    now = time.time()
+    try:
+        with _connect() as conn:
+            conn.execute(
+                "INSERT INTO events (t, day, source, kind, detail, data) VALUES (?,?,?,?,?,?)",
+                (now, date.fromtimestamp(now).isoformat(), source, kind, detail[:500],
+                 json.dumps(data, sort_keys=True, default=str) if data else None))
+    except sqlite3.Error as exc:
+        print(f"history event not written: {exc}", flush=True)
+
+
+def config_snapshot(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+    """Everything that shapes a decision, secrets reduced to set/not set."""
+    system = {f["key"]: f["value"] for f in config_payload(config)}
+    return {"settings": dict(settings), "config": system}
+
+
+def diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, list[Any]]:
+    return {k: [before.get(k), after.get(k)] for k in sorted(set(before) | set(after)) if before.get(k) != after.get(k)}
+
+
+def describe_diff(changes: dict[str, list[Any]]) -> str:
+    return ", ".join(f"{k}: {a} -> {b}" for k, (a, b) in changes.items()) or "no change"
+
+
+# ---------------------------------------------------------------- recorder
 
 
 class Recorder:
@@ -70,6 +154,7 @@ class Recorder:
         self.last = 0.0
         self.acc: dict[str, Any] = {}
         self.backed_up = ""
+        self.config: dict[str, Any] = {}
         self._import_legacy()
 
     def _import_legacy(self) -> None:
@@ -95,8 +180,9 @@ class Recorder:
             ENERGY_PATH.rename(ENERGY_PATH.with_suffix(".jsonl.imported"))
 
     def add(self, state: dict[str, Any], car: dict[str, Any], config: dict[str, Any], now: float | None = None) -> None:
-        """One inverter reading. car is charger status.json (charging, amps) or {}."""
+        """One inverter reading. car is charger status.json (charging, amps, tag ...) or {}."""
         now = now or time.time()
+        self.config = config
         slot = int(now // SLOT) * SLOT
         if slot != self.slot:
             self.flush()
@@ -110,10 +196,12 @@ class Recorder:
         pv = float(state.get("pv_watts") or 0)
         volts = float(state.get("battery_volts") or 0)
         soc = state.get("battery_soc")
-        charging = bool(car.get("charging")) and now - float(car.get("time_epoch") or 0) < 90
+        fresh = now - float(car.get("time_epoch") or 0) < 90  # charger alive and deciding
+        charging = bool(car.get("charging")) and fresh
         amps = int(car.get("amps") or 0) if charging else 0
         car_w = amps * float(config["tesla"]["charge_voltage"]) * float(config["tesla"].get("phases", 1))
         pv_for_car = max(0.0, min(car_w, pv - float(config["inverter"]["idle_watts"])))
+        tag = str(car.get("tag") or "") if fresh else "no_data"
         a = self.acc
         a["secs"] = a.get("secs", 0.0) + dt
         for key, watts in (
@@ -126,18 +214,38 @@ class Recorder:
         ):
             a[key] = a.get(key, 0.0) + watts * h
         a["pv_w_max"] = max(a.get("pv_w_max", 0.0), pv)
+        a["load_w_max"] = max(a.get("load_w_max", 0.0), float(state.get("load_watts") or 0))
         a["pv1_v_max"] = max(a.get("pv1_v_max", 0.0), float(state.get("pv1_voltage") or 0))
         a["pv2_v_max"] = max(a.get("pv2_v_max", 0.0), float(state.get("pv2_voltage") or 0))
-        a["grid_secs"] = a.get("grid_secs", 0.0) + (dt if state.get("grid_active") else 0.0)
-        a["car_secs"] = a.get("car_secs", 0.0) + (dt if charging else 0.0)
+        for key, on in (
+            ("grid_secs", bool(state.get("grid_active"))),
+            ("car_secs", charging),
+            ("nodata_secs", tag == "no_data"),
+            ("hard_secs", tag == "hard"),
+            ("paused_secs", tag == "paused"),
+            ("car_off_secs", tag == "car"),
+            ("low_secs", tag == "low"),
+            ("batt_blocked_secs", fresh and car.get("policy_ok") is False),
+        ):
+            a[key] = a.get(key, 0.0) + (dt if on else 0.0)
         a["car_amps_max"] = max(a.get("car_amps_max", 0), amps)
         a["v_sum"] = a.get("v_sum", 0.0) + volts * dt
+        a["grid_v_sum"] = a.get("grid_v_sum", 0.0) + float(state.get("grid_voltage") or 0) * dt
         a["batt_v_min"] = min(a.get("batt_v_min", 999.0), volts) if volts else a.get("batt_v_min", 999.0)
         a["batt_v_max"] = max(a.get("batt_v_max", 0.0), volts)
         if soc is not None:
             a["soc_sum"] = a.get("soc_sum", 0.0) + float(soc) * dt
             a["soc_secs"] = a.get("soc_secs", 0.0) + dt
             a["soc_min"] = min(a.get("soc_min", 101.0), float(soc))
+        if state.get("inverter_temp_c") is not None:
+            a["temp_c"] = max(a.get("temp_c", -99.0), float(state["inverter_temp_c"]))
+        if state.get("ambient_c") is not None:
+            a["ambient_sum"] = a.get("ambient_sum", 0.0) + float(state["ambient_c"]) * dt
+            a["ambient_secs"] = a.get("ambient_secs", 0.0) + dt
+        if fresh:
+            if car.get("car_soc") is not None:
+                a["car_soc"], a["car_limit"] = car.get("car_soc"), car.get("car_limit")
+            a.setdefault("policies", Counter())[str(car.get("battery_mode") or "?")] += dt
         a.setdefault("modes", Counter())[state.get("inverter_mode") or "?"] += dt
 
     def flush(self) -> None:
@@ -146,14 +254,20 @@ class Recorder:
             return
         secs = a["secs"]
         row = {k: round(a.get(k, 0.0), 3) for k in WH_KEYS}
+        row.update({k: round(a.get(k, 0.0), 1) for k in SECS_KEYS})
         row.update(
             t=self.slot, day=date.fromtimestamp(self.slot).isoformat(), secs=round(secs, 1),
-            pv_w_max=round(a["pv_w_max"], 1), pv1_v_max=round(a["pv1_v_max"], 1), pv2_v_max=round(a["pv2_v_max"], 1),
-            grid_secs=round(a["grid_secs"], 1), car_secs=round(a["car_secs"], 1), car_amps_max=a["car_amps_max"],
+            pv_w_max=round(a["pv_w_max"], 1), load_w_max=round(a["load_w_max"], 1),
+            pv1_v_max=round(a["pv1_v_max"], 1), pv2_v_max=round(a["pv2_v_max"], 1),
+            car_amps_max=a["car_amps_max"],
             batt_v=round(a["v_sum"] / secs, 2), batt_v_min=round(a["batt_v_min"], 2) if a["batt_v_min"] < 999 else None,
-            batt_v_max=round(a["batt_v_max"], 2),
+            batt_v_max=round(a["batt_v_max"], 2), grid_v=round(a["grid_v_sum"] / secs, 1),
             soc=round(a["soc_sum"] / a["soc_secs"], 1) if a.get("soc_secs") else None,
             soc_min=a.get("soc_min") if a.get("soc_secs") else None,
+            temp_c=round(a["temp_c"], 1) if "temp_c" in a else None,
+            ambient_c=round(a["ambient_sum"] / a["ambient_secs"], 1) if a.get("ambient_secs") else None,
+            car_soc=a.get("car_soc"), car_limit=a.get("car_limit"),
+            battery_mode=a["policies"].most_common(1)[0][0] if a.get("policies") else None,
             mode=a["modes"].most_common(1)[0][0],
         )
         cols = ", ".join(row)
@@ -164,6 +278,8 @@ class Recorder:
         if today != self.backed_up:
             self.backed_up = today
             self.backup()
+            if self.config:  # once a day, so any row can be matched to the configuration of its time
+                event("reader", "snapshot", "daily configuration snapshot", config_snapshot(self.config, load_settings(self.config)))
 
     def backup(self) -> None:
         try:
@@ -184,10 +300,14 @@ class Recorder:
 DAY_SQL = """
 SELECT day,
   SUM(pv1_wh) pv1_wh, SUM(pv2_wh) pv2_wh, SUM(pv_wh) pv_wh, MAX(pv_w_max) pv_w_max,
-  SUM(load_wh) load_wh, SUM(grid_wh) grid_wh, SUM(grid_secs) grid_secs,
+  SUM(load_wh) load_wh, MAX(load_w_max) load_w_max, SUM(grid_wh) grid_wh, SUM(grid_secs) grid_secs,
   SUM(batt_in_wh) batt_in_wh, SUM(batt_out_wh) batt_out_wh,
   MIN(batt_v_min) batt_v_min, MAX(batt_v_max) batt_v_max, MIN(soc_min) soc_min, MAX(soc) soc_max,
   SUM(car_wh) car_wh, SUM(car_from_batt_wh) car_from_batt_wh, MAX(car_amps_max) car_amps_max, SUM(car_secs) car_secs,
+  SUM(nodata_secs) nodata_secs, SUM(hard_secs) hard_secs, SUM(paused_secs) paused_secs,
+  SUM(car_off_secs) car_off_secs, SUM(low_secs) low_secs, SUM(batt_blocked_secs) batt_blocked_secs,
+  MAX(temp_c) temp_max, MIN(ambient_c) ambient_min, MAX(ambient_c) ambient_max,
+  MIN(grid_v) grid_v_min,
   SUM(CASE WHEN secs > 0 AND pv_wh * 3600 / secs >= :sun THEN secs ELSE 0 END) sun_secs,
   SUM(secs) secs
 FROM samples WHERE day >= :since GROUP BY day ORDER BY day
@@ -205,10 +325,9 @@ def days(count: int, sun_min_watts: float = 200) -> list[dict[str, Any]]:
     with _connect(readonly=True) as conn:
         rows = [dict(r) for r in conn.execute(DAY_SQL, {"since": _since(count), "sun": sun_min_watts})]
     for r in rows:
-        r["sun_hours"] = round((r.pop("sun_secs") or 0) / 3600, 2)
-        r["grid_hours"] = round((r.pop("grid_secs") or 0) / 3600, 2)
-        r["car_hours"] = round((r.pop("car_secs") or 0) / 3600, 2)
-        r["hours_recorded"] = round((r.pop("secs") or 0) / 3600, 1)
+        for key in ("sun_secs", "secs", *SECS_KEYS):
+            name = "hours_recorded" if key == "secs" else key[:-5] + "_hours"
+            r[name] = round((r.pop(key) or 0) / 3600, 2)
         for k, v in list(r.items()):
             if k.endswith("_wh"):
                 r[k[:-3] + "_kwh"] = round((v or 0) / 1000, 3)
@@ -216,27 +335,32 @@ def days(count: int, sun_min_watts: float = 200) -> list[dict[str, Any]]:
     return rows
 
 
+def _fold(rows: list[dict[str, Any]], into: dict[str, Any]) -> None:
+    """Sum kWh and hours, keep max of *_max and min of *_min."""
+    for r in rows:
+        for k, v in r.items():
+            if k.endswith("_kwh") or k.endswith("_hours") or k == "hours_recorded":
+                into[k] = round(into.get(k, 0.0) + (v or 0), 3)
+            elif k.endswith("_max") and v is not None:
+                into[k] = max(into.get(k) if into.get(k) is not None else v, v)
+            elif k.endswith("_min") and v is not None:
+                into[k] = min(into.get(k) if into.get(k) is not None else v, v)
+
+
 def months(day_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for r in day_rows:
-        m = out.setdefault(r["day"][:7], {"month": r["day"][:7], "days": 0, "pv_w_max": 0, "soc_min": None})
+        m = out.setdefault(r["day"][:7], {"month": r["day"][:7], "days": 0})
         m["days"] += 1
-        m["pv_w_max"] = max(m["pv_w_max"], r["pv_w_max"] or 0)
-        if r["soc_min"] is not None:
-            m["soc_min"] = r["soc_min"] if m["soc_min"] is None else min(m["soc_min"], r["soc_min"])
-        for k, v in r.items():
-            if k.endswith("_kwh") or k.endswith("_hours"):
-                m[k] = round(m.get(k, 0) + (v or 0), 3)
+        _fold([r], m)
     return list(out.values())
 
 
 def totals(day_rows: list[dict[str, Any]]) -> dict[str, Any]:
-    t: dict[str, Any] = {"days": len(day_rows), "pv_w_max": 0.0, "best_day": None, "best_day_kwh": 0.0}
+    t: dict[str, Any] = {"days": len(day_rows), "best_day": None, "best_day_kwh": 0.0}
+    _fold(day_rows, t)
+    t.setdefault("pv_w_max", 0.0)
     for r in day_rows:
-        for k, v in r.items():
-            if k.endswith("_kwh") or k.endswith("_hours"):
-                t[k] = round(t.get(k, 0.0) + (v or 0), 3)
-        t["pv_w_max"] = max(t["pv_w_max"], r["pv_w_max"] or 0)
         if (r["pv_kwh"] or 0) > t["best_day_kwh"]:
             t["best_day"], t["best_day_kwh"] = r["day"], r["pv_kwh"]
     return t
@@ -259,21 +383,93 @@ def today_curve() -> list[dict[str, Any]]:
     return out
 
 
+def events(count: int, limit: int = 200, kinds: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    """Newest first, for the last count days (0 = all)."""
+    if not DB_PATH.exists():
+        return []
+    sql = "SELECT id, t, source, kind, detail, data FROM events WHERE day >= ?"
+    args: list[Any] = [_since(count)]
+    if kinds:
+        sql += f" AND kind IN ({','.join('?' * len(kinds))})"
+        args += list(kinds)
+    sql += " ORDER BY t DESC LIMIT ?"
+    args.append(limit)
+    with _connect(readonly=True) as conn:
+        rows = [dict(r) for r in conn.execute(sql, args)]
+    for r in rows:
+        r["time"] = datetime.fromtimestamp(r["t"]).isoformat(timespec="seconds")
+        r["data"] = json.loads(r["data"]) if r["data"] else {}
+    return rows
+
+
+def sessions(count: int) -> list[dict[str, Any]]:
+    """Charging sessions from the command events, newest first, with the energy from the samples."""
+    if not DB_PATH.exists():
+        return []
+    with _connect(readonly=True) as conn:
+        cmds = conn.execute(
+            "SELECT t, detail, data FROM events WHERE day >= ? AND kind IN ('command', 'car') ORDER BY t",
+            (_since(count),)).fetchall()
+        out: list[dict[str, Any]] = []
+        open_: dict[str, Any] | None = None
+        for row in cmds:
+            d = json.loads(row["data"]) if row["data"] else {}
+            if d.get("ok") is False:
+                continue  # the command never reached the car
+            action = d.get("action")
+            if action in ("start", "adopt"):
+                if open_:
+                    open_["end"], open_["ended"] = row["t"], "another start"
+                    out.append(open_)
+                open_ = {"start": row["t"], "end": None, "amps_max": int(d.get("amps") or 0), "amps_start": int(d.get("amps") or 0),
+                         "car_soc_start": d.get("car_soc"), "car_soc_end": None, "battery_mode": d.get("battery_mode"),
+                         "soc_start": d.get("soc"), "soc_end": None, "ended": "", "adopted": action == "adopt"}
+            elif open_ and action == "set":
+                open_["amps_max"] = max(open_["amps_max"], int(d.get("amps") or 0))
+            elif open_ and action in ("stop", "cleared"):
+                open_["end"] = row["t"]
+                open_["ended"] = d.get("reason") or row["detail"]
+                open_["car_soc_end"], open_["soc_end"] = d.get("car_soc"), d.get("soc")
+                out.append(open_)
+                open_ = None
+        if open_:
+            out.append(open_)
+        done = []
+        for s in out:
+            end = s["end"] or time.time()
+            agg = conn.execute(
+                "SELECT SUM(car_wh) car_wh, SUM(car_from_batt_wh) batt_wh, SUM(pv_wh) pv_wh FROM samples WHERE t >= ? AND t < ?",
+                (int(s["start"] // SLOT) * SLOT, end)).fetchone()
+            stamp = lambda t: datetime.fromtimestamp(t).isoformat(timespec="minutes")  # noqa: E731
+            done.append({
+                "time": stamp(s["start"]), "end_time": stamp(s["end"]) if s["end"] else "",
+                "hours": round((end - s["start"]) / 3600, 2), "amps_start": s["amps_start"], "amps_max": s["amps_max"],
+                "car_kwh": round((agg["car_wh"] or 0) / 1000, 2), "car_from_batt_kwh": round((agg["batt_wh"] or 0) / 1000, 2),
+                "pv_kwh": round((agg["pv_wh"] or 0) / 1000, 2), "battery_mode": s["battery_mode"],
+                "soc_start": s["soc_start"], "soc_end": s["soc_end"], "car_soc_start": s["car_soc_start"], "car_soc_end": s["car_soc_end"],
+                "ended": s["ended"], "adopted": s["adopted"], "start": s["start"], "end": s["end"],
+            })
+    return list(reversed(done))
+
+
 def to_csv(step: str, count: int, sun_min_watts: float = 200) -> str:
-    """'day' rows or raw '5min' rows for the last count days (0 = all), as CSV text."""
+    """'day' rows, raw '5min' rows, 'events' or 'sessions' for the last count days (0 = all), as CSV text."""
     buf = io.StringIO()
-    if step == "5min":
+    if step in ("5min", "events"):
         if not DB_PATH.exists():
             return ""
         with _connect(readonly=True) as conn:
-            cur = conn.execute("SELECT * FROM samples WHERE day >= ? ORDER BY t", (_since(count),))
+            if step == "5min":
+                cur = conn.execute("SELECT * FROM samples WHERE day >= ? ORDER BY t", (_since(count),))
+            else:
+                cur = conn.execute("SELECT t, source, kind, detail, data FROM events WHERE day >= ? ORDER BY t", (_since(count),))
             names = [d[0] for d in cur.description]
             writer = csv.writer(buf)
             writer.writerow(["time", *names[1:]])
             for r in cur:
-                writer.writerow([datetime.fromtimestamp(r["t"]).isoformat(timespec="minutes"), *list(r)[1:]])
+                writer.writerow([datetime.fromtimestamp(r["t"]).isoformat(timespec="minutes" if step == "5min" else "seconds"), *list(r)[1:]])
         return buf.getvalue()
-    rows = days(count, sun_min_watts)
+    rows = sessions(count) if step == "sessions" else days(count, sun_min_watts)
     if rows:
         writer = csv.DictWriter(buf, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -286,17 +482,44 @@ def report(count: int = 7, sun_min_watts: float = 200) -> str:
     if not rows:
         return "No history yet. The reader writes a row every 5 minutes.\n"
     t = totals(rows)
+    sess = sessions(count)
     lines = [
         f"Solar / battery / car report, {count} days to {date.today()} ({t['days']} days with data)",
         f"PV produced:          {t.get('pv_kwh', 0):.2f} kWh   (PV1 {t.get('pv1_kwh', 0):.2f}, PV2 {t.get('pv2_kwh', 0):.2f})",
         f"Peak PV:              {t['pv_w_max']:.0f} W   best day {t['best_day']} {t['best_day_kwh']:.2f} kWh",
         f"Sun hours:            {t.get('sun_hours', 0):.1f} h   (PV above {sun_min_watts:.0f} W)",
-        f"Delivered to car:     {t.get('car_kwh', 0):.2f} kWh over {t.get('car_hours', 0):.1f} h",
+        f"Delivered to car:     {t.get('car_kwh', 0):.2f} kWh over {t.get('car_hours', 0):.1f} h in {len(sess)} sessions",
         f"  from battery (est): {t.get('car_from_batt_kwh', 0):.2f} kWh",
-        f"Battery in / out:     {t.get('batt_in_kwh', 0):.2f} / {t.get('batt_out_kwh', 0):.2f} kWh",
+        f"Battery in / out:     {t.get('batt_in_kwh', 0):.2f} / {t.get('batt_out_kwh', 0):.2f} kWh   lowest SOC {t.get('soc_min')}%",
         f"Grid import:          {t.get('grid_kwh', 0):.3f} kWh over {t.get('grid_hours', 0):.1f} h   (target 0)",
+        f"Inverter max temp:    {t.get('temp_max') if t.get('temp_max') is not None else '?'} C   ambient {t.get('ambient_min')}..{t.get('ambient_max')} C",
+        "Hours not charging because:",
+    ]
+    lines += [f"  {label:36} {t.get(key, 0):6.1f} h" for key, label in HOURS_LABELS.items()]
+    if sess:
+        lines.append("Sessions (newest first):")
+        for s in sess[:20]:
+            lines.append(f"  {s['time']}  {s['hours']:5.2f} h  max {s['amps_max']:2} A  {s['car_kwh']:.2f} kWh"
+                         f"  batt {s['car_from_batt_kwh']:.2f}  ended: {s['ended'] or 'still charging'}")
+    lines += [
         "",
         "If grid import is not zero, check the Sungold charger source (solar only)",
         "and the back-to-grid voltage, which must sit below batteries.hard_stop_volts.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str]) -> None:
+    """python3 history.py [--days N] [--events] [--csv day|5min|events|sessions]"""
+    count = int(argv[argv.index("--days") + 1]) if "--days" in argv else 7
+    if "--csv" in argv:
+        sys.stdout.write(to_csv(argv[argv.index("--csv") + 1], count))
+        return
+    sys.stdout.write(report(count))
+    if "--events" in argv:
+        for e in reversed(events(count, 500)):
+            print(f"{e['time']}  {e['source']:9} {e['kind']:10} {e['detail']}")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

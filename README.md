@@ -24,7 +24,12 @@ The car must be plugged into a circuit fed by the Sungold's AC output. A utility
 
 ## Long-term data
 
-The inverter reader writes one row every 5 minutes to `history.db` (SQLite, in the app folder, about 15 MB a year) with watt-hours per PV input, load, grid, battery in and out, car, car-from-battery, min/max voltage and SOC, peak PV, and seconds on grid. The row is integrated from every 5-second reading, so cloudy days total correctly. It is kept across code updates, copied to `history.db.bak` once a day, and the Stats tab and CSV downloads read from it. It records whenever the reader has inverter data, whether or not the charger is running.
+Everything needed to judge later whether this setup works, and under what conditions, is kept in `history.db` (SQLite, in the app folder, about 20 MB a year, never pruned, copied to `history.db.bak` once a day, kept across code updates). Two tables:
+
+- `samples`: one row every 5 minutes from the inverter reader, integrated from every reading so cloudy days total correctly. Per row: watt-hours per PV input, load, grid, battery in and out, car and car-from-battery; peak PV and load; min/avg/max battery voltage and SOC; grid voltage; inverter and ambient temperature (SRNE registers 0x0220 to 0x0223, when the firmware answers them); the car's SOC and limit; the battery policy in force; and how many seconds the charger spent charging, without inverter data, in a hard stop, paused, with the car unplugged, waiting for sun, or blocked by the battery policy. It records whenever the reader has inverter data, whether or not the charger is running.
+- `events`: every car command and its result (or failure), hard stops and recoveries, car state surprises (stopped by itself, started by itself, amps mismatch), settings and config changes with old and new values, pause/resume, service starts and stops, inverter cable changes, and a configuration snapshot (settings plus config without secrets) at every charger start and once a day. Charging sessions, with their energy, policy, car SOC before and after and the reason they ended, are built from these.
+
+The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py --days 30 --events` (on the Pi) all read from it. For anything else, `sqlite3 history.db` works on a copy: `history.db.bak` is a clean file you can `scp` home.
 
 ## What runs where
 
@@ -64,7 +69,7 @@ The SOC shown is the inverter's estimate from voltage. On LiFePO4 that's rough i
 - Dashboard: `https://shed-pi.local:8443`, behind a password (change it in Settings). The login is meant to keep casual visitors on your Wi-Fi out. Don't expose it to the internet. A session lasts a year per device, or until you press Log out. `http://shed-pi.local:8080` forwards to the secure address.
 - The certificate: the Pi signs its own, with a certificate authority it makes on first start (`certs/`, kept across updates). Until a device trusts that CA the browser warns once and you click through, and Safari and password managers (Bitwarden, iCloud Keychain) refuse to fill the password. `/setup` on the dashboard has the certificate download and the three taps that fix both. Then Share → Add to Home Screen installs it as a full-screen app with the sun icon. The Live tab shows PV, battery, grid, inverter mode, the car, and why the controller is doing what it does. It has a Pause button.
 - Pause before plugging the car into any other outlet: dashboard button, `./disable.sh`, or a file named `DISABLED`. The Pi sends one stop, then leaves the car alone. `./enable.sh` or Resume undoes it.
-- History: the Stats tab. Pick 7 days, 30 days, 3 months, a year or everything and it shows totals (PV per input, car, car-from-battery, grid, sun hours, peak, best day), a per-day or per-month bar chart, today's watts through the day, and a table with each day's PV1, PV2, peak, sun hours, car, grid, lowest SOC and lowest voltage. Three buttons download CSV for a spreadsheet: one row per day, or the raw 5-minute rows. A text version of the last 7 days: `.venv/bin/python charger.py --report`.
+- History: the Stats tab. Pick 7 days, 30 days, 3 months, a year or everything and it shows totals (PV per input, car, car-from-battery, grid, sun hours, peak, best day), a per-day or per-month bar chart, today's watts through the day, the hours the car was not charging and why, the charging sessions (length, max amps, kWh, from battery, policy, car SOC, why it ended), a table with each day's PV1, PV2, peak, sun hours, car, grid, lowest SOC, lowest voltage, max temperature and hours without data, and the latest events. Buttons download CSV for a spreadsheet: one row per day, the raw 5-minute rows, all sessions, all events. A text version of the last 7 days: `.venv/bin/python charger.py --report`.
 - Both PV inputs: the SRNE registers report PV1 and PV2 separately, so the Live tab shows both without any setting. (With the PI30 protocol the reader asks for the second MPPT with `QPIGS2`, Settings → Solar array; blank it if that inverter has one input.) Panel count, watts, tilt and direction per input live in the same section so the "% of rated" figure and the long-term numbers mean something.
 - Inverter protocol: Settings → Inverter. `srne` is the Sungold SPH / 10K (USB-B port, 9600 baud, Modbus address from the inverter's menu item 30, normally 1). `pi30` is for Voltronic-style inverters. The USB-B port is shared with the inverter's Wi-Fi dongle socket and RS485 port: use one of them, not two, or the two masters talk over each other and nothing answers.
 - Logs: the Logs tab (charger decisions and the system journal), or `journalctl -u solar-tesla -u sungold-monitor -f`.
@@ -81,7 +86,7 @@ The SOC shown is the inverter's estimate from voltage. On LiFePO4 that's rough i
 | `hotspot.txt` | Password of the fallback hotspot (mode 600) | app folder |
 | `certs/` | The Pi's own certificate authority (`ca.*`, kept across updates, trusted once per phone) and the dashboard certificate it signs (re-issued when the Pi's name or addresses change) | app folder |
 | `zero/` | Pi Zero card tools and keys: `ble_ssh_key` (shed Pi → Zero SSH), `private.pem`/`public.pem` (car key, only on the Zero), `tesla-control` binary | your computer; only `ble_ssh_key` goes to the Pi 4 |
-| `history.db` | Long-term history, one row per 5 minutes (SQLite); `history.db.bak` is a daily copy | app folder, kept across updates |
+| `history.db` | Long-term history: one row per 5 minutes plus an events table (SQLite); `history.db.bak` is a daily copy | app folder, kept across updates |
 | `controller_state.json` | Whether we started the car, so a restart doesn't lose track | app folder, written on change |
 | `live_watts.json`, `status.json`, `charger.log` | Live data | `/run/solar` (RAM, spares the SD card) |
 
@@ -91,3 +96,7 @@ Anything local can feed the controller instead of the USB reader by writing `liv
 
 - Fill a Tesla quickly. 2.4 kW of panels make about 8–11 kWh on a clear summer day and a fraction of that in December. At 120 V the car also spends a fixed few hundred watts running its own electronics, more in the cold.
 - Protect you if the car is plugged into a utility outlet.
+
+## Tests
+
+`python3 tests/test_history.py` (or `python3 -m pytest tests/`) checks the history recorder, the day and session queries, the config snapshot's secret scrubbing and the SRNE temperature parsing against a throwaway database. No hardware needed.

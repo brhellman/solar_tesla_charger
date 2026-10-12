@@ -139,6 +139,7 @@ class SrneInverter:
         self.pv2_supported = True
         self.l2_supported = True
         self.l2_note = ""
+        self.temps_retry_at = 0.0  # 0x0220.. temperatures; backed off 10 min when the firmware refuses them
 
     def open(self) -> None:
         import serial
@@ -203,14 +204,21 @@ class SrneInverter:
                 self.l2_note = f"L2 leg not reported ({exc})"[:120]
                 if "exception" in str(exc):
                     self.l2_supported = False
-        return parse_srne(a, machine, b, l2, self.pv2_supported)
+        temps: tuple[int, ...] = ()
+        if time.monotonic() >= self.temps_retry_at:
+            try:
+                temps = self.read(0x0220, 4)
+            except ModbusError:
+                self.temps_retry_at = time.monotonic() + 600
+        return parse_srne(a, machine, b, l2, self.pv2_supported, temps)
 
 
 def _signed(value: int) -> int:
     return value - 0x10000 if value & 0x8000 else value
 
 
-def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[int, ...], pv2: bool = True) -> dict[str, Any]:
+def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[int, ...], pv2: bool = True,
+               temps: tuple[int, ...] = ()) -> dict[str, Any]:
     """Register blocks -> the same state dict parse_qpigs makes.
 
     a: 0x0100.. SOC, batt V*10, batt A*10 (signed, + = charging), temps, load DC,
@@ -218,6 +226,7 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
     b: 0x0212.. bus V*10, grid V*10, A*10, Hz*100, out V*10, A*10, Hz*100,
        load A*10, -, load W, load VA, -, mains charge A*10, load %
     l2: 0x022A.. grid V L2, -, out V L2, -, out A L2, -, load A L2, -, load W L2, -, load VA L2, -, load % L2
+    temps: 0x0220.. DC-DC, DC-AC, transformer, ambient, 0.1 C signed (empty when not answered)
     """
     soc = a[0] & 0xFF
     batt_v = a[1] * 0.1
@@ -259,6 +268,9 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
     else:
         charge_amps, discharge_amps = 0.0, abs(batt_a)
     pv_w = pv1_w + (pv2_w or 0.0)
+    degrees = [round(_signed(t) * 0.1, 1) for t in temps[:4]]
+    degrees = [d if -40 <= d <= 150 else None for d in degrees]
+    modules = [d for d in degrees[:3] if d is not None]
     return {
         "pv_watts": max(0.0, pv_w),
         "pv1_watts": max(0.0, pv1_w),
@@ -285,6 +297,9 @@ def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[i
         "charge_watts": charge_w,
         "load_l1_watts": float(b[9]),
         "load_l2_watts": float(l2[8]) if len(l2) >= 13 else None,
+        "inverter_temp_c": max(modules) if modules else None,
+        "ambient_c": degrees[3] if len(degrees) == 4 else None,
+        "temps_c": degrees,
         "time": datetime.now().isoformat(timespec="seconds"),
         "time_epoch": time.time(),
     }
@@ -815,10 +830,28 @@ HTML = """<!doctype html>
       <div class="hint" id="today-note"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k">Hours the car was not charging, and why</div>
+      <div class="kv" id="why"></div>
+      <div class="hint">Counted from the charger's decision every 10 seconds, so a long "not enough sun" is weather and a long "battery policy" is the SOC floor or sun_only doing its job.</div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k" id="sess-title">Charging sessions</div>
+      <div style="overflow-x:auto; margin-top:0.5rem"><table id="sessions"><thead><tr>
+        <th>Started</th><th class="r">Hours</th><th class="r">Max A</th><th class="r">kWh</th><th class="r wide">From batt</th><th class="wide">Policy</th><th class="r wide">Car %</th><th>Ended because</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
       <div class="k" id="tbl-title">Days</div>
       <div style="overflow-x:auto; margin-top:0.5rem"><table id="days"><thead><tr>
-        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th>
+        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Max &deg;C</th><th class="r wide">No data h</th>
       </tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k" id="ev-title">Events</div>
+      <div style="overflow-x:auto; margin-top:0.5rem"><table id="events"><thead><tr>
+        <th>When</th><th class="wide">Who</th><th>What</th>
+      </tr></thead><tbody></tbody></table></div>
+      <div class="hint">Every car command and its result, hard stops, settings and config changes (old to new), service starts and stops, inverter cable changes, and a configuration snapshot at every start and once a day.</div>
     </div>
     <div class="panel">
       <div class="k">Download for a spreadsheet</div>
@@ -826,8 +859,10 @@ HTML = """<!doctype html>
         <a class="btn ghost" href="/api/history.csv?step=day&days=0">All days, one row per day</a>
         <a class="btn ghost" href="/api/history.csv?step=5min&days=92">Last 3 months, 5-minute rows</a>
         <a class="btn ghost" href="/api/history.csv?step=5min&days=0">Everything, 5-minute rows</a>
+        <a class="btn ghost" href="/api/history.csv?step=sessions&days=0">All charging sessions</a>
+        <a class="btn ghost" href="/api/history.csv?step=events&days=0">All events</a>
       </div>
-      <p class="hint">Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates. PV is split per inverter input so you can compare the two strings.</p>
+      <p class="hint">Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates and are never pruned. Each 5-minute row has PV per inverter input, load, grid, battery in and out, car, voltages, SOC, temperatures, the car's SOC, the battery policy in force and what the charger was doing. On the Pi, <code>python3 history.py --days 30 --events</code> prints the same.</p>
     </div>
   </section>
   <section id="settings" class="view">
@@ -1095,11 +1130,30 @@ async function loadStats() {
   $('today-note').textContent = h.today.length ? 'Gold: PV. Blue: shed load including the car. Green: car.' : '';
   $('tbl-title').textContent = monthly ? 'Months' : 'Days';
   const n = v => v == null ? '—' : v;
+  const hrs = v => (v || 0).toFixed(1);
   $('days').querySelector('tbody').innerHTML = rows.slice().reverse().map(r =>
     '<tr><td class="nw">' + esc(r.day || r.month) + '</td><td class="r wide">' + kwh(r.pv1_kwh) + '</td><td class="r wide">' + kwh(r.pv2_kwh) + '</td><td class="r"><b>' + kwh(r.pv_kwh) +
-    '</b></td><td class="r wide">' + Math.round(r.pv_w_max || 0) + '</td><td class="r">' + (r.sun_hours || 0).toFixed(1) + '</td><td class="r">' + kwh(r.car_kwh) +
-    '</td><td class="r wide">' + kwh(r.car_from_batt_kwh) + '</td><td class="r">' + kwh(r.grid_kwh) + '</td><td class="r">' + n(r.soc_min) + '</td><td class="r wide">' + n(r.batt_v_min) + '</td></tr>'
-  ).join('') || '<tr><td colspan="11">No days yet.</td></tr>';
+    '</b></td><td class="r wide">' + Math.round(r.pv_w_max || 0) + '</td><td class="r">' + hrs(r.sun_hours) + '</td><td class="r">' + kwh(r.car_kwh) +
+    '</td><td class="r wide">' + kwh(r.car_from_batt_kwh) + '</td><td class="r">' + kwh(r.grid_kwh) + '</td><td class="r">' + n(r.soc_min) + '</td><td class="r wide">' + n(r.batt_v_min) +
+    '</td><td class="r wide">' + n(r.temp_max) + '</td><td class="r wide">' + hrs(r.nodata_hours) + '</td></tr>'
+  ).join('') || '<tr><td colspan="13">No days yet.</td></tr>';
+  const why = Object.entries(h.hours_labels).map(([k, label]) => cell(label, hrs(t[k]) + ' h'));
+  why.push(cell('charging', hrs(t.car_hours) + ' h'), cell('hours recorded', hrs(t.hours_recorded) + ' h'));
+  if (t.temp_max != null) why.push(cell('inverter max', t.temp_max + ' \u00b0C' + (t.ambient_max != null ? ', ambient ' + t.ambient_min + '..' + t.ambient_max + ' \u00b0C' : '')));
+  $('why').innerHTML = t.days ? why.join('') : '<div class="hint">Nothing yet.</div>';
+  const sess = h.sessions || [];
+  $('sess-title').textContent = 'Charging sessions, ' + label + (sess.length ? ' (' + sess.length + (sess.length >= 60 ? '+' : '') + ')' : '');
+  const carPct = s => s.car_soc_start == null ? '—' : s.car_soc_start + (s.car_soc_end != null ? ' \u2192 ' + s.car_soc_end : '');
+  $('sessions').querySelector('tbody').innerHTML = sess.map(s =>
+    '<tr><td class="nw">' + esc(s.time.replace('T', ' ')) + (s.adopted ? ' <span class="hint">(started by the car)</span>' : '') + '</td><td class="r">' + s.hours.toFixed(2) +
+    '</td><td class="r">' + s.amps_max + '</td><td class="r"><b>' + kwh(s.car_kwh) + '</b></td><td class="r wide">' + kwh(s.car_from_batt_kwh) +
+    '</td><td class="wide">' + esc(s.battery_mode || '') + '</td><td class="r wide">' + carPct(s) + '</td><td>' + esc(s.ended || 'still charging') + '</td></tr>'
+  ).join('') || '<tr><td colspan="8">No sessions in this range.</td></tr>';
+  const evs = h.events || [];
+  $('ev-title').textContent = 'Events, ' + label + (evs.length >= 80 ? ' (latest 80; download the CSV for all)' : '');
+  $('events').querySelector('tbody').innerHTML = evs.map(e =>
+    '<tr><td class="nw">' + esc(e.time.replace('T', ' ')) + '</td><td class="wide">' + esc(e.source + ' ' + e.kind) + '</td><td>' + esc(e.detail) + '</td></tr>'
+  ).join('') || '<tr><td colspan="3">No events in this range.</td></tr>';
 }
 let schema = null;
 async function loadSettings() {
@@ -1522,10 +1576,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({
                 "days": day_rows, "months": history.months(history.days(0, sun)) if count == 0 or count > 92 else [],
                 "totals": history.totals(day_rows), "today": history.today_curve(),
+                "sessions": history.sessions(count)[:60], "events": history.events(count, 80),
+                "hours_labels": history.HOURS_LABELS,
                 "array": array_watts(config), "sun_min_watts": sun,
             })
         elif path == "/api/history.csv":
-            step = "5min" if "step=5min" in self.path else "day"
+            step = next((s for s in ("5min", "events", "sessions") if f"step={s}" in self.path), "day")
             count = _query_int(self.path, "days", 0, 0, 36500)
             sun = float(load_settings(load_config())["sun_min_watts"])
             name = f"shed-solar-{step}-{datetime.now().date()}.csv"
@@ -1598,7 +1654,13 @@ class Handler(BaseHTTPRequestHandler):
             elif not self._authed():
                 self._json({"error": "login needed"}, 401)
             elif path == "/api/config":
-                write_json_atomic(CONFIG_PATH, apply_config_update(load_config(), body))
+                before = load_config()
+                after = apply_config_update(before, body)
+                write_json_atomic(CONFIG_PATH, after)
+                changes = history.diff({f["key"]: f["value"] for f in config_payload(before)},
+                                       {f["key"]: f["value"] for f in config_payload(after)})
+                if changes:
+                    history.event("dashboard", "config", "config changed: " + history.describe_diff(changes), changes)
                 self._json({"system": config_payload(load_config())})
             elif path == "/api/password":
                 with LOGIN_LOCK:
@@ -1611,14 +1673,21 @@ class Handler(BaseHTTPRequestHandler):
                     set_password(str(body.get("new", "")))
                     self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
             elif path == "/api/settings":
-                clean = validate_settings(body, load_config())
+                config = load_config()
+                clean = validate_settings(body, config)
+                changes = history.diff(load_settings(config), clean)
                 write_json_atomic(SETTINGS_PATH, clean)
+                if changes:
+                    history.event("dashboard", "settings", "settings changed: " + history.describe_diff(changes), changes)
                 self._json(clean)
             elif path == "/api/pause":
+                was = PAUSE_PATH.exists()
                 if body.get("paused"):
                     PAUSE_PATH.write_text("Paused from the dashboard.\n", encoding="utf-8")
                 else:
                     PAUSE_PATH.unlink(missing_ok=True)
+                if was != PAUSE_PATH.exists():
+                    history.event("dashboard", "service", "paused from the dashboard" if not was else "resumed from the dashboard")
                 self._json({"paused": PAUSE_PATH.exists()})
             elif path == "/api/pi/action":
                 self._json({"result": pi.run_action(str(body.get("action", "")))})
@@ -1729,6 +1798,7 @@ def main() -> None:
                       int(inverter_cfg.get("modbus_address") or 1), int(inverter_cfg.get("modbus_baud") or 9600))
             if inv is not None and choice != wanted:
                 print(f"inverter connection changed to {choice[0]} ({protocol}); reopening", flush=True)
+                history.event("reader", "port", f"inverter connection changed to {choice[0]} ({protocol}); reopening")
                 inv.close()
                 inv = None
             if inv is None:
@@ -1745,7 +1815,9 @@ def main() -> None:
                 else:
                     inv = Inverter(port, choice[1])
                 inv.open()
-                print(f"opened {port} ({protocol}{'' if protocol != 'srne' else f', address {choice[3]}, {choice[4]} baud'})", flush=True)
+                opened = f"opened {port} ({protocol}{'' if protocol != 'srne' else f', address {choice[3]}, {choice[4]} baud'})"
+                print(opened, flush=True)
+                history.event("reader", "port", opened, {"port": port, "after_errors": errors})
             if isinstance(inv, SrneInverter):
                 state = inv.poll()
                 mode = state["inverter_mode"]
@@ -1787,6 +1859,8 @@ def main() -> None:
                 mqtt.publish(state)
             if errors:
                 print(f"inverter answers again after {errors} failed polls", flush=True)
+                if errors >= 3:
+                    history.event("reader", "port", f"inverter answers again after {errors} failed polls", {"errors": errors})
                 errors = 0
             if time.monotonic() - last_print >= 60:  # once a minute is plenty for the journal
                 last_print = time.monotonic()
@@ -1800,6 +1874,8 @@ def main() -> None:
             errors += 1
             if errors <= 3 or errors % 20 == 0:  # don't flood the journal while the cable is bad
                 print(f"read error ({errors}): {exc}", flush=True)
+            if errors == 3:
+                history.event("reader", "port", f"inverter not answering: {exc}"[:300], {"errors": errors})
             if inv:
                 inv.close()
                 inv = None

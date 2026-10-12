@@ -32,7 +32,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import history
 from common import (
@@ -105,6 +105,7 @@ class Decision:
     reason: str
     tag: str  # short, stable label used to decide when to log a hold
     urgent: bool = False  # safety stop that ignores the start/stop cooldown
+    policy_ok: bool = True  # battery policy allowed the battery to assist
 
 
 @dataclass
@@ -479,8 +480,8 @@ def hard_stop_reason(plant: Plant, config: dict[str, Any]) -> str:
 
 def budget(
     plant: Plant, state: ControllerState, config: dict[str, Any], settings: dict[str, Any]
-) -> tuple[float, float, str]:
-    """PV surplus for the car, and how much the battery may add by policy."""
+) -> tuple[float, float, bool, str]:
+    """PV surplus for the car, how much the battery may add by policy, whether policy allowed it, and why."""
     inverter = config["inverter"]
     watts_per_amp = config["tesla"]["charge_voltage"] * config["tesla"]["phases"]
     if plant.load_watts is None:
@@ -495,7 +496,7 @@ def budget(
     mode = settings["battery_mode"]
     soc, volts = plant.battery_soc, plant.battery_volts
     if soc is None and volts is None:
-        return pv_surplus, 0.0, reason + ", no battery reading, PV only"
+        return pv_surplus, 0.0, False, reason + ", no battery reading, PV only"
     if mode == "drain":
         ok, why = True, "above hard floor"
     elif soc is not None:
@@ -507,7 +508,7 @@ def budget(
     if ok and mode == "sun_only" and plant.pv_watts < settings["sun_min_watts"]:
         ok, why = False, f"sun is down (pv < {settings['sun_min_watts']} W)"
     assist = float(settings["battery_assist_watts"]) if ok else 0.0
-    return pv_surplus, assist, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
+    return pv_surplus, assist, ok, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
 
 
 def decide(
@@ -537,7 +538,7 @@ def decide(
     watts_per_amp = tesla["charge_voltage"] * tesla["phases"]
     min_amps, max_amps = int(settings["min_amps"]), int(settings["max_amps"])
 
-    pv_surplus, assist, reason = budget(plant, state, config, settings)
+    pv_surplus, assist, ok, reason = budget(plant, state, config, settings)
     available = pv_surplus + assist
     # In sun_only the amps follow the sun; the battery only keeps a session alive.
     basis = pv_surplus if settings["battery_mode"] == "sun_only" else available
@@ -554,7 +555,15 @@ def decide(
 
     cooled = now - state.last_start_stop >= settings["start_stop_cooldown_seconds"]
     amp_cooled = now - state.last_amp_change >= settings["amp_step_cooldown_seconds"]
+    decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason)
+    decision.policy_ok = ok
+    return decision
 
+
+def _decide_amps(
+    state: ControllerState, settings: dict[str, Any], basis: float, steady: float, available: float,
+    amps_for: Callable[[float], int], cooled: bool, amp_cooled: bool, min_amps: int, reason: str,
+) -> Decision:
     if not state.charging:
         target = amps_for(steady)
         if steady >= settings["start_watts"] and target >= min_amps:
@@ -599,6 +608,7 @@ class Controller:
         self.last_plant: Plant | None = None
         self.last_tag = ""
         self.last_log = 0.0
+        self.settings: dict[str, Any] = load_settings(config)
 
     @staticmethod
     def _tesla_key(config: dict[str, Any]) -> str:
@@ -615,8 +625,9 @@ class Controller:
             note = "zero ok" if proc.returncode == 0 else f"zero offline: {(proc.stderr.strip().splitlines() or ['ssh failed'])[-1][:120]}"
         except (OSError, subprocess.SubprocessError) as exc:
             note = f"zero offline: {exc}"[:150]
-        if note != state.car_note:
+        if note != state.car_note and (note == "zero ok") != (state.car_note.startswith("zero ok")):
             log(f"pi zero link: {note}")
+            self.event("car", f"pi zero link: {note}", action="zero")
         state.car_note = note
 
     def _car_sized_load(self) -> bool:
@@ -656,13 +667,19 @@ class Controller:
             state.car_note += f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_limit else f", {state.car_soc:.0f}%"
         if state.charging and charging_state in {"Disconnected", "Complete", "Stopped"}:
             log(f"car says {charging_state}; clearing our charging state")
+            self.event("car", f"car says {charging_state}; our session ended without a stop command",
+                       action="cleared", reason=f"car {charging_state.lower()}", amps=state.amps)
             state.charging, state.amps = False, 0
             state.save()
         elif not state.charging and charging_state == "Charging":
             # Started from the app or a schedule. Adopt it so policy applies.
             state.charging, state.amps = True, int(snap["amps"] or 0)
             log(f"car is charging at {state.amps} A without us; taking over")
+            self.event("car", f"car charging at {state.amps} A on its own; taking over", action="adopt", amps=state.amps)
             state.save()
+        elif state.charging and charging_state == "Charging" and snap.get("amps") not in (None, state.amps):
+            self.event("car", f"car reports {snap['amps']} A, we set {state.amps} A", action="mismatch", amps=state.amps,
+                       car_amps=snap["amps"])
         if snap.get("latitude") is not None:
             state.away = self._distance_note(float(snap["latitude"]), float(snap["longitude"]))
             state.last_location_check = now
@@ -697,8 +714,12 @@ class Controller:
             result = self.tesla.apply(decision)
         except Exception as exc:
             state.last_error = str(exc)[:300]
+            self.event("command", f"{decision.action} {decision.amps} A FAILED: {state.last_error}",
+                       action=decision.action, amps=decision.amps, reason=decision.reason, ok=False, error=state.last_error)
             return f"COMMAND FAILED: {state.last_error}"
         state.last_error = ""
+        self.event("command", f"{decision.action} {decision.amps} A: {decision.reason}",
+                   action=decision.action, amps=decision.amps, reason=decision.reason, ok=True, result=result[:200])
         if decision.action == "start":
             state.charging, state.amps = True, decision.amps
             state.last_start_stop = state.last_amp_change = now
@@ -727,12 +748,13 @@ class Controller:
 
     def run_once(self) -> None:
         self.config = config = load_config()
-        settings = load_settings(config)
+        self.settings = settings = load_settings(config)
         self.reader.max_age = float(config["safety"]["max_data_age_seconds"])
         if self._tesla_key(config) != self.tesla_key:
             self.tesla, self.tesla_key = Tesla(config), self._tesla_key(config)
             self.state.last_error = ""
             log(f"car connection settings changed; backend is now {self.tesla.backend}")
+            self.event("service", f"car connection settings changed; backend is now {self.tesla.backend}")
         now = time.time()
         state = self.state
 
@@ -761,6 +783,18 @@ class Controller:
             decision.reason += f" ({error})"
         self._report(plant, decision, settings, result, "", now)
 
+    NOTABLE = {"hard", "no_data", "paused", "car"}  # situations worth a history event when they begin or end
+
+    def event(self, kind: str, detail: str, **data: Any) -> None:
+        """A history event with the plant and car numbers of the moment attached."""
+        plant, state = self.last_plant, self.state
+        data.update(
+            pv=round(plant.pv_watts) if plant else None, soc=plant.battery_soc if plant else None,
+            load=round(plant.load_watts) if plant and plant.load_watts is not None else None,
+            car_soc=state.car_soc, car_limit=state.car_limit, battery_mode=self.settings.get("battery_mode"),
+        )
+        history.event("charger", kind, detail, data)
+
     def _report(
         self, plant: Plant | None, decision: Decision, settings: dict[str, Any], result: str, paused: str, now: float
     ) -> None:
@@ -769,6 +803,8 @@ class Controller:
         if decision.action not in {"hold", "paused"} or decision.tag != self.last_tag or now - self.last_log >= 300 or result:
             pv = f"pv={plant.pv_watts:5.0f}W soc={plant.battery_soc}" if plant else "pv=?"
             log(f"{decision.action:6} {decision.amps:2}A  {pv}  {decision.reason}  {result}".rstrip())
+            if decision.tag != self.last_tag and (decision.tag in self.NOTABLE or self.last_tag in self.NOTABLE):
+                self.event("situation", decision.reason, tag=decision.tag, was=self.last_tag, action=decision.action, amps=decision.amps)
             self.last_tag, self.last_log = decision.tag, now
         write_json_atomic(
             STATUS_PATH,
@@ -786,6 +822,8 @@ class Controller:
                 "battery_soc": plant.battery_soc if plant else None,
                 "surplus_watts": round(decision.surplus_watts, 1),
                 "action": decision.action,
+                "tag": decision.tag,
+                "policy_ok": decision.policy_ok,
                 "amps": state.amps,
                 "charging": state.charging,
                 "car_watts": round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"]) if state.charging else 0,
@@ -800,6 +838,7 @@ class Controller:
 
     def shutdown(self) -> None:
         """Service stopping: no controller means no solar session."""
+        self.event("service", "charger stopping", charging=self.state.charging)
         if self.state.charging and self.tesla.live and not self.state.away:
             log("service stopping; stopping the car")
             log(self.command(Decision("stop", 0, 0, "service stopping", "exit", urgent=True), time.time()))
@@ -841,6 +880,8 @@ def main() -> None:
         f"bank {bank_kwh:.1f} kWh, backend {controller.tesla.backend}, charging {controller.state.charging}."
     )
     once = "--once" in sys.argv
+    history.event("charger", "snapshot", f"charger online, backend {controller.tesla.backend}, charging {controller.state.charging}",
+                  history.config_snapshot(config, controller.settings))
     try:
         while True:
             try:

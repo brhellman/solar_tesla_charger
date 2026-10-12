@@ -23,7 +23,7 @@ from common import HERE, ssh_options, ssh_target
 HOTSPOT_SSID = "shed-pi"
 HOTSPOT_CONNECTION = "shed-hotspot"
 HOTSPOT_PATH = HERE / "hotspot.txt"  # password, written by install.sh
-HOTSPOT_URL = "http://10.42.0.1:8080"
+HOTSPOT_URL = "https://10.42.0.1:8443"  # the certificate covers this address too
 SERVICES = {"charger": "solar-tesla", "reader": "sungold-monitor"}
 
 ACTIONS = {

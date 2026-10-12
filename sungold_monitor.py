@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import atexit
 import getpass
+import html
 import json
 import os
 import select
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -40,6 +42,7 @@ from typing import Any
 
 import history
 import pi
+import tls
 from common import (
     AUTH_PATH,
     BATTERY_MODES,
@@ -72,6 +75,8 @@ from common import (
 
 HTTP_BIND = os.environ.get("SUNGOLD_HTTP_BIND", "0.0.0.0")
 HTTP_PORT = int(os.environ.get("SUNGOLD_HTTP_PORT", "8080"))
+HTTPS_PORT = int(os.environ.get("SUNGOLD_HTTPS_PORT", "8443"))  # 0 turns HTTPS off
+HTTPS_ON = False  # set by serve() once the certificate is in place
 MQTT_ENABLED = os.environ.get("SUNGOLD_MQTT", "0") == "1"
 MQTT_HOST = os.environ.get("SUNGOLD_MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.environ.get("SUNGOLD_MQTT_PORT", "1883"))
@@ -1191,7 +1196,9 @@ async function loadPi() {
   const wifi = w.hotspot ? 'FALLBACK HOTSPOT shed-pi' : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
   const cpu = p.cpu_temp != null ? p.cpu_temp.toFixed(0) + ' \\u00b0C' : 'n/a';
   const rows = [
-    ['Hostname', p.hostname + '.local'], ['Addresses', (p.addresses || []).join(', ') || 'none'], ['Wi-Fi', wifi],
+    ['Hostname', p.hostname + '.local'], ['Addresses', (p.addresses || []).join(', ') || 'none'],
+    ['Secure address', p.https_port ? 'https://' + p.hostname + '.local:' + p.https_port + ' (certificate setup: /setup)' : 'off (openssl missing?); plain http only'],
+    ['Wi-Fi', wifi],
     ['Uptime', p.uptime || 'n/a'], ['CPU', cpu + (p.throttle ? ' \\u00b7 ' + p.throttle : '')],
     ['Memory free', p.memory_free_mb != null ? p.memory_free_mb + ' MB' : 'n/a'], ['SD card free', p.disk_free_gb + ' GB'],
     ['Clock', p.time_synced == null ? 'n/a' : (p.time_synced ? 'synced' : 'NOT synced')],
@@ -1284,6 +1291,9 @@ LOGIN_HTML = """<!doctype html>
     font-size: 0.8rem; font-weight: 500; background: transparent; color: #f0d78c; border: 1px solid rgba(212,160,23,0.5); }
   #msg { color: #ff8d8d; font-size: 0.85rem; min-height: 1em; }
   h1 svg { width: 1.15em; height: 1.15em; vertical-align: -0.14em; margin-right: 0.15em; }
+  .hint { color: #93a4c3; font-size: 0.8rem; margin: 0; line-height: 1.45; }
+  .hint:empty { display: none; }
+  .hint a { color: #f0d78c; }
 </style>
 <!--ICONS-->
 <!-- A plain HTML form, posted the ordinary way: that is what Safari, Bitwarden
@@ -1299,7 +1309,55 @@ LOGIN_HTML = """<!doctype html>
   </div>
   <button type="submit">Log in</button>
   <div id="msg"><!--MSG--></div>
+  <p class="hint"><!--HTTPS--></p>
 </form>
+"""
+
+# Shown without login: how to trust the Pi's certificate so the secure address works.
+SETUP_HTML = """<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0c2340">
+<title>Shed Solar setup</title>
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: #e8eef8;
+    background: radial-gradient(700px 400px at 0% 0%, rgba(30, 77, 140, 0.5), transparent 60%), #0c2340; line-height: 1.5; }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0.4rem 0 0.6rem; } h1 span { color: #f0d78c; }
+  h2 { font-size: 0.8rem; color: #f0d78c; letter-spacing: 0.06em; text-transform: uppercase; margin: 1.4rem 0 0.4rem; }
+  p { margin: 0.5rem 0; } ol { padding-left: 1.3rem; margin: 0.3rem 0; } li { margin: 0.45rem 0; }
+  a { color: #f0d78c; } code { color: #f0d78c; }
+  .btn { display: inline-block; text-decoration: none; border-radius: 999px; padding: 0.65rem 1.2rem; font-weight: 600;
+    background: #d4a017; color: #1a1404; margin: 0.3rem 0.5rem 0.3rem 0; }
+  .btn.ghost { background: transparent; color: #f0d78c; border: 1px solid rgba(212,160,23,0.5); }
+  .muted { color: #93a4c3; font-size: 0.85rem; }
+</style>
+<main>
+  <h1>Shed <span>solar</span>: trust the Pi's certificate</h1>
+  <p>The dashboard is served over https with a certificate the Pi made itself. Until a device trusts it,
+  the browser shows a warning you can click through, and Safari, Bitwarden and the other password managers
+  refuse to fill the password. Trust it once per phone or computer and both go away.</p>
+  <p><a class="btn" href="https://<!--HOST-->:<!--PORT-->/">https://<!--HOST-->:<!--PORT--></a>
+     <a class="btn ghost" href="/ca.crt">Download the certificate</a></p>
+  <h2>iPhone or iPad, once</h2>
+  <ol>
+    <li>Tap <b>Download the certificate</b> above and <b>Allow</b> the configuration profile.</li>
+    <li>Open <b>Settings</b>. Tap <b>Profile Downloaded</b> at the top (or General &rarr; VPN &amp; Device Management), then <b>Install</b>.</li>
+    <li>Settings &rarr; <b>General</b> &rarr; <b>About</b> &rarr; scroll to the bottom &rarr; <b>Certificate Trust Settings</b> &rarr; turn on <b>Shed solar CA</b>.</li>
+    <li>Open the secure address above, log in, and add it to your Home Screen from there (Share &rarr; Add to Home Screen). Remove the old icon.</li>
+  </ol>
+  <h2>Mac</h2>
+  <p>Download the certificate, open it (it lands in Keychain Access), double-click it there and set Trust &rarr; <b>Always Trust</b>.</p>
+  <h2>Android</h2>
+  <p>Download it, then Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; <b>CA certificate</b>.</p>
+  <h2>Windows and Linux browsers</h2>
+  <p>Chrome and Edge: <code>chrome://settings/certificates</code> &rarr; Authorities &rarr; Import. Firefox: Settings &rarr; Privacy &amp; Security &rarr; Certificates &rarr; View &rarr; Authorities &rarr; Import.</p>
+  <p class="muted">The certificate covers only this Pi (<!--HOST--> and its addresses, including the fallback hotspot) and is signed by a
+  certificate authority that exists only on this Pi. The old http address simply forwards here.</p>
+</main>
 """
 
 # Icons used by both pages, as SVG symbols: a happy sun and a solar panel on a post.
@@ -1373,19 +1431,65 @@ def _query_int(path: str, key: str, default: int, low: int, high: int) -> int:
     return default
 
 
+class QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Browsers probe and drop connections, and a client that does not
+        # trust the certificate fails its TLS handshake. No traceback for those.
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 30  # a stalled client cannot hold a thread (or a TLS handshake) open forever
+
+    def setup(self) -> None:
+        super().setup()  # applies the timeout to the connection
+        if isinstance(self.connection, ssl.SSLSocket):
+            self.connection.do_handshake()  # here, in this thread, not in the accept loop
+
+    @property
+    def secure(self) -> bool:
+        return isinstance(self.connection, ssl.SSLSocket)
+
+    def _host(self) -> str:
+        """The name the browser used for us, without the port, safe for HTML and URLs."""
+        host = self.headers.get("Host", "") or f"{socket.gethostname()}.local"
+        return html.escape(host.partition(":")[0])
+
+    def _to_https(self, path: str, code: int) -> bool:
+        """Plain http goes to the secure address, except what a device needs before it trusts the certificate."""
+        if not HTTPS_ON or self.secure or path in {"/setup", "/ca.crt"}:
+            return False
+        self._send(b"", "text/plain", code, {"Location": f"https://{self._host()}:{HTTPS_PORT}{self.path}"})
+        return True
+
     def _authed(self) -> bool:
         morsel = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
         return bool(morsel) and check_session(morsel.value)
 
     def _cookie(self, value: str, max_age: int) -> dict[str, str]:
-        return {"Set-Cookie": f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict"}
+        secure = "; Secure" if self.secure else ""
+        return {"Set-Cookie": f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict{secure}"}
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if self._to_https(path, 302):
+            return
         if path == "/login":
             msg = "Wrong password." if "wrong=1" in self.path else ""
-            self._send(LOGIN_HTML.replace("<!--MSG-->", msg).encode(), "text/html; charset=utf-8")
+            hint = '<a href="/setup">Remove the certificate warning and let Safari fill the password.</a>' if HTTPS_ON else ""
+            self._send(LOGIN_HTML.replace("<!--MSG-->", msg).replace("<!--HTTPS-->", hint).encode(), "text/html; charset=utf-8")
+        elif path == "/setup":
+            page = SETUP_HTML.replace("<!--HOST-->", self._host()).replace("<!--PORT-->", str(HTTPS_PORT))
+            self._send(page.encode(), "text/html; charset=utf-8")
+        elif path == "/ca.crt":
+            try:
+                self._send(tls.CA_DER.read_bytes(), "application/x-x509-ca-cert",
+                           headers={"Content-Disposition": 'attachment; filename="shed-solar-ca.crt"'})
+            except OSError:
+                self._json({"error": "no certificate yet; HTTPS is off on this Pi"}, 404)
         elif path == "/manifest.webmanifest":
             self._send(MANIFEST, "application/manifest+json", headers={"Cache-Control": "max-age=86400"})
         elif path in STATIC:
@@ -1430,7 +1534,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/settings":
             self._json(settings_payload())
         elif path == "/api/pi":
-            self._json(pi.status())
+            self._json({**pi.status(), "https_port": HTTPS_PORT if HTTPS_ON else 0})
         elif path == "/api/wifi":
             self._json({"networks": pi.wifi_list(), "known": pi.known_networks()})
         elif path == "/api/journal":
@@ -1464,6 +1568,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if self._to_https(path, 307):  # 307 keeps the form post, so a login over http still logs in
+            return
         content_type = self.headers.get("Content-Type", "")
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1551,9 +1657,30 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve() -> None:
-    server = ThreadingHTTPServer((HTTP_BIND, HTTP_PORT), Handler)
+    global HTTPS_ON
+    server = QuietServer((HTTP_BIND, HTTP_PORT), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     print(f"dashboard http://{socket.gethostname()}.local:{HTTP_PORT}", flush=True)
+    if HTTPS_PORT <= 0:
+        return
+    try:
+        note = tls.ensure_certs()
+        context = tls.context()
+    except subprocess.CalledProcessError as exc:
+        print(f"no HTTPS: openssl failed: {(exc.stderr or '').strip()[-300:]}", flush=True)
+        return
+    except Exception as exc:  # openssl missing, unwritable folder, ...
+        print(f"no HTTPS ({exc}); password managers will not fill on the plain http page", flush=True)
+        return
+    if note:
+        print(note, flush=True)
+    secure = QuietServer((HTTP_BIND, HTTPS_PORT), Handler)
+    # The handshake runs in each request's own thread (Handler.setup), so one
+    # slow or hostile client cannot stall the accept loop for everyone.
+    secure.socket = context.wrap_socket(secure.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=secure.serve_forever, daemon=True).start()
+    HTTPS_ON = True
+    print(f"dashboard https://{socket.gethostname()}.local:{HTTPS_PORT} (http forwards here; trust certs/ca.crt once per device: /setup)", flush=True)
 
 
 def password_cli() -> bool:

@@ -9,6 +9,7 @@ zero/public.pem
 zero/known_hosts
 firstboot.conf
 .stamp
+certs/
 
 # Built binary (see BLUETOOTH.md for the build command)
 zero/tesla-control

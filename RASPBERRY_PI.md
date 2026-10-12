@@ -26,7 +26,7 @@ With the freshly imaged SD card still in your computer, run once:
 bash prepare_card.sh /run/media/$USER/bootfs
 ```
 
-It copies this folder onto the card's boot partition and tells the Pi to install itself on its first boot: wait for Wi-Fi and the internet, install, start the services, and print everything to `solar-install.log` on the boot partition. It also prints the dashboard password and the fallback hotspot password, so write those down. Then put the card in the Pi at the shed and power it up. About five minutes later the dashboard is at `http://shed-pi.local:8080`. Nothing ever needs a screen or keyboard.
+It copies this folder onto the card's boot partition and tells the Pi to install itself on its first boot: wait for Wi-Fi and the internet, install, start the services, and print everything to `solar-install.log` on the boot partition. It also prints the dashboard password and the fallback hotspot password, so write those down. Then put the card in the Pi at the shed and power it up. About five minutes later the dashboard is at `https://shed-pi.local:8443`. Nothing ever needs a screen or keyboard.
 
 ## 3b. Install over SSH
 
@@ -40,7 +40,7 @@ ssh YOUR_USER@shed-pi.local bash solar_tesla_charger/install.sh
 It installs everything, starts both services, and ends by printing the dashboard address and a password:
 
 ```
- http://shed-pi.local:8080
+ https://shed-pi.local:8443
  http://192.168.1.40:8080
  Password: amber-00-comet-00
 ```
@@ -53,7 +53,7 @@ The first run also prepares the Pi for life in a shed, so you don't have to:
 - Wi-Fi power saving off, which is what usually makes a remote Pi vanish from the network
 - the Pi 4's hardware watchdog, so a locked-up kernel reboots itself within 15 s (needs one reboot after the first install; the installer says so)
 - a systemd watchdog on both services, so a hung loop is restarted after 5 minutes
-- a network watchdog: no network for 4 minutes bounces Wi-Fi; 8 minutes starts the Pi's own **fallback hotspot** `shed-pi` (password printed by the installer and shown on the Pi tab). Join it from a phone, open `http://10.42.0.1:8080`, and give the Pi a working Wi-Fi network on the Pi tab. Every 10 minutes the hotspot drops to retry the real network.
+- a network watchdog: no network for 4 minutes bounces Wi-Fi; 8 minutes starts the Pi's own **fallback hotspot** `shed-pi` (password printed by the installer and shown on the Pi tab). Join it from a phone, open `https://10.42.0.1:8443`, and give the Pi a working Wi-Fi network on the Pi tab. Every 10 minutes the hotspot drops to retry the real network.
 - a **Pi tab** on the dashboard: addresses, Wi-Fi signal, temperature, service health, Wi-Fi scan and join, restart services, reboot, shut down. The Logs tab shows the system journal, so inverter cable problems are visible without SSH.
 
 Both services stay well under 1% CPU. There's no need for a fan; a passive heatsink case is enough even in summer.
@@ -62,8 +62,8 @@ Both services stay well under 1% CPU. There's no need for a fan; a passive heats
 
 1. Dashboard → Pi → **Shut down Pi** (or `sudo poweroff`). Wait until the green light stops blinking, then unplug it.
 2. Plug the Sungold's USB-B cable into it, then power. It needs nothing else.
-3. Within two minutes it is back at `http://shed-pi.local:8080`. Settings, password and history are kept. If the dashboard shows "no inverter data", pick the port on Settings → Inverter connection.
-4. If it never shows up: wait 10 minutes, then look for the Wi-Fi network `shed-pi` on your phone. Join it and open `http://10.42.0.1:8080` to fix the Wi-Fi. SSH works there too: `ssh YOUR_USER@10.42.0.1`.
+3. Within two minutes it is back at `https://shed-pi.local:8443`. Settings, password and history are kept. If the dashboard shows "no inverter data", pick the port on Settings → Inverter connection.
+4. If it never shows up: wait 10 minutes, then look for the Wi-Fi network `shed-pi` on your phone. Join it and open `https://10.42.0.1:8443` to fix the Wi-Fi. SSH works there too: `ssh YOUR_USER@10.42.0.1`.
 
 ## 4. Everything else is on the dashboard
 
@@ -73,6 +73,7 @@ Log in, then:
 2. Leave the car backend on **dry run** for a day. The Live tab's controller line and the Logs tab show what it would have done.
 3. **Settings → Car connection**: choose Tessie, enter the VIN and token, and Save. The charger switches within 10 seconds.
 4. **Settings → Dashboard password**: change the generated password if you like.
+5. On your phone, open `https://shed-pi.local:8443/setup` once (click through the certificate warning the first time) and follow the three steps to trust the Pi's certificate. After that there is no warning, Safari fills the password from your password manager, and Add to Home Screen gives a proper app.
 
 ## If something goes wrong
 

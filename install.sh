@@ -15,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 APP_DIR=$(pwd)
 PORT=8080
+HTTPS_PORT=8443
 
 if [ "$(id -u)" -eq 0 ]; then
   USER_NAME=${SOLAR_USER:-}
@@ -34,7 +35,7 @@ step() { printf '\n==> %s\n' "$*"; }
 
 step "System packages"
 sudo apt-get update -qq
-sudo apt-get install -y -qq python3-venv python3-pip curl avahi-daemon >/dev/null
+sudo apt-get install -y -qq python3-venv python3-pip curl avahi-daemon openssl >/dev/null
 sudo systemctl enable -q --now ssh 2>/dev/null || true   # headless: never lose SSH
 
 step "Permissions: inverter USB port, system journal, network"
@@ -195,10 +196,14 @@ echo
 echo "================================================================"
 echo " Installed. Open the dashboard from a phone or computer on your Wi-Fi:"
 echo
-echo "   http://$(hostname).local:${PORT}"
+echo "   https://$(hostname).local:${HTTPS_PORT}"
 for ip in $(hostname -I); do
-  case "$ip" in *:*) ;; *) echo "   http://${ip}:${PORT}" ;; esac
+  case "$ip" in *:*) ;; *) echo "   https://${ip}:${HTTPS_PORT}" ;; esac
 done
+echo
+echo " The Pi signs its own certificate. The browser warns once; to remove the"
+echo " warning and let Safari fill the password, open /setup on the dashboard."
+echo " (http://$(hostname).local:${PORT} forwards to the secure address.)"
 echo
 if [ -n "$PASSWORD" ]; then
   echo " Password: ${PASSWORD}"
@@ -209,7 +214,7 @@ fi
 if [ -n "$HOTSPOT_PW" ]; then
   echo
   echo " If the Pi ever cannot reach your Wi-Fi for 8 minutes, it starts its own"
-  echo " hotspot. Join it from a phone and open http://10.42.0.1:${PORT}"
+  echo " hotspot. Join it from a phone and open https://10.42.0.1:${HTTPS_PORT}"
   echo "   Wi-Fi name: shed-pi    password: ${HOTSPOT_PW}"
 fi
 echo

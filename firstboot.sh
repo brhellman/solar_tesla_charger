@@ -17,7 +17,8 @@ SRC=/boot/firmware/solar_tesla_charger
 LOG=/var/log/solar-install.log
 STAMP_DIR=/var/lib/solar
 USER_NAME=${SOLAR_USER:-$(sed -n 's/^SOLAR_USER=//p' "$SRC/firstboot.conf" 2>/dev/null | head -1)}
-KEEP="config.json auth.json hotspot.txt settings.json controller_state.json history.db history.db.bak history.db-wal history.db-shm energy_log.jsonl energy_log.jsonl.imported weekly_report.txt"
+# certs/ca.* is the Pi's own certificate authority: phones trust it once, so it must survive updates.
+KEEP="config.json auth.json hotspot.txt settings.json controller_state.json history.db history.db.bak history.db-wal history.db-shm energy_log.jsonl energy_log.jsonl.imported weekly_report.txt certs/ca.key certs/ca.crt certs/ca.der"
 
 [ -d "$SRC" ] || exit 0
 new_stamp=$(cat "$SRC/.stamp" 2>/dev/null || echo "none")
@@ -54,14 +55,14 @@ echo "copying $SRC to $DEST"
 mkdir -p "$DEST"
 KEEP_DIR=$(mktemp -d)
 for f in $KEEP; do
-  [ -f "$DEST/$f" ] && cp -p "$DEST/$f" "$KEEP_DIR/$f"
+  [ -f "$DEST/$f" ] && mkdir -p "$KEEP_DIR/$(dirname "$f")" && cp -p "$DEST/$f" "$KEEP_DIR/$f"
 done
 cp -r "$SRC"/. "$DEST"/
 rm -f "$DEST/firstboot.sh" "$DEST/firstboot.conf" "$DEST/.stamp"
 for f in $KEEP; do
-  [ -f "$KEEP_DIR/$f" ] && mv "$KEEP_DIR/$f" "$DEST/$f"
+  [ -f "$KEEP_DIR/$f" ] && mkdir -p "$DEST/$(dirname "$f")" && mv "$KEEP_DIR/$f" "$DEST/$f"
 done
-rmdir "$KEEP_DIR" 2>/dev/null
+rm -rf "$KEEP_DIR"
 # config.json: keep every value the dashboard set, add new keys, and fill in
 # blanks with the card's defaults (for example the Pi Zero's address).
 if [ -f "$SRC/config.json" ] && [ -f "$DEST/config.json" ]; then
@@ -83,7 +84,7 @@ print("config.json merged")
 EOF
 fi
 chown -R "$USER_NAME:$USER_NAME" "$DEST"
-chmod 600 "$DEST"/config.json "$DEST"/auth.json "$DEST"/hotspot.txt "$DEST"/zero/ble_ssh_key 2>/dev/null
+chmod 600 "$DEST"/config.json "$DEST"/auth.json "$DEST"/hotspot.txt "$DEST"/zero/ble_ssh_key "$DEST"/certs/*.key 2>/dev/null
 chmod +x "$DEST"/*.sh
 
 if SOLAR_USER=$USER_NAME bash "$DEST/install.sh"; then

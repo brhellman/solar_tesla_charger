@@ -4,7 +4,7 @@
 #
 #   no gateway for  4 min: bounce Wi-Fi
 #   no gateway for  8 min: start the fallback hotspot "shed-pi", so you can
-#                          reach the Pi from a phone at http://10.42.0.1:8080
+#                          reach the Pi from a phone at https://10.42.0.1:8443
 #   hotspot up, every 10 min: drop it and try the real network again
 #   offline for 6 hours: reboot, in case the Wi-Fi driver is wedged
 #

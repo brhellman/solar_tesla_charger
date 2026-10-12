@@ -115,13 +115,13 @@ echo
 echo "   user:        ${USER_NAME}"
 echo "   hostname:    ${HOST:-?}"
 echo "   Wi-Fi:       ${WIFI:-(none in network-config!)}"
-echo "   dashboard:   http://${HOST:-raspberrypi}.local:8080   (about 5 minutes after power-up)"
+echo "   dashboard:   https://${HOST:-raspberrypi}.local:8443   (about 5 minutes after power-up)"
 echo "   password:    ${PASSWORD}"
 echo
 echo " If it cannot reach that Wi-Fi for 8 minutes it starts its own hotspot:"
 echo "   Wi-Fi name:  shed-pi"
 echo "   password:    ${HOTSPOT_PW}"
-echo "   dashboard:   http://10.42.0.1:8080     ssh ${USER_NAME}@10.42.0.1"
+echo "   dashboard:   https://10.42.0.1:8443    ssh ${USER_NAME}@10.42.0.1"
 echo
 echo " Install progress is written to solar-install.log on this boot partition."
 echo " Updating later: run this again on the card, put it back, boot. The Pi"

@@ -632,10 +632,29 @@ HTML = """<!doctype html>
   .flow .shd { stroke: #4c8dff; } .flow .carn { stroke: #c08cff; } .flow .inv { stroke: rgba(255,255,255,0.35); }
   .flow .dash.sun { stroke: var(--gold); } .flow .dash.bat { stroke: var(--green-bright); } .flow .dash.grd { stroke: var(--red); }
   .flow .dash.shd { stroke: #4c8dff; } .flow .dash.carn { stroke: #c08cff; }
-  @media (prefers-reduced-motion: reduce) { .flow .dash { animation: none; stroke-dasharray: none; stroke-width: 2.5; } }
+  /* The sun: rays turn slowly while it shines, it smiles with the output, and sleeps at night. */
+  .flow .rays { transform-box: view-box; transform-origin: 180px 30px; animation: spin 40s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .flow .sungrp .eyes-shut, .flow .sungrp .smile-small, .flow .sungrp .mouth-sleep, .flow .sungrp .zz { display: none; }
+  .flow .sungrp[data-mood="ok"] .smile-big { display: none; }
+  .flow .sungrp[data-mood="ok"] .smile-small { display: inline; }
+  .flow .sungrp[data-mood="asleep"] .rays, .flow .sungrp[data-mood="asleep"] .eyes-open, .flow .sungrp[data-mood="asleep"] .smile-big { display: none; }
+  .flow .sungrp[data-mood="asleep"] .eyes-shut, .flow .sungrp[data-mood="asleep"] .mouth-sleep, .flow .sungrp[data-mood="asleep"] .zz { display: inline; }
+  .flow .sungrp[data-mood="asleep"] .body { fill: #7a5d12; stroke: #a8862a; }
+  .flow .sungrp .zz { font-size: 10px; text-transform: none; animation: bob 3s ease-in-out infinite; }
+  @keyframes bob { 50% { transform: translateY(-2px); } }
+  /* Small inline icons next to labels. */
+  .ico { width: 1.6em; height: 1.15em; vertical-align: -0.22em; }
+  .ico.sun { width: 1.2em; height: 1.2em; vertical-align: -0.18em; }
+  h1 .ico.sun { width: 1.15em; height: 1.15em; vertical-align: -0.14em; margin-right: 0.15em; }
+  @media (prefers-reduced-motion: reduce) {
+    .flow .dash { animation: none; stroke-dasharray: none; stroke-width: 2.5; }
+    .flow .rays, .flow .sungrp .zz { animation: none; }
+  }
 </style>
+<!--ICONS-->
 <header>
-  <h1>Shed <span>solar</span></h1>
+  <h1><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
   <div class="sub">Solar and battery only, never the grid &middot; <span id="stamp">&hellip;</span></div>
 </header>
 <nav>
@@ -650,12 +669,12 @@ HTML = """<!doctype html>
     <div class="panel flow" style="margin-bottom:0.75rem" aria-label="Where the power is going right now">
       <svg viewBox="0 0 360 242" role="img">
         <!-- wires: solar down, battery left, grid right, shed and car below -->
-        <path class="wire" d="M180 56 L180 98"/>
+        <path class="wire" d="M180 61 L180 98"/>
         <path class="wire" d="M156 122 L81 122"/>
         <path class="wire" d="M204 122 L282 122"/>
         <path class="wire" d="M166 142 L104 186"/>
         <path class="wire" d="M194 142 L222 194"/>
-        <path id="fl-sun" class="dash sun" d="M180 56 L180 98"/>
+        <path id="fl-sun" class="dash sun" d="M180 61 L180 98"/>
         <path id="fl-bat" class="dash bat" d="M156 122 L81 122"/>
         <path id="fl-grd" class="dash grd" d="M282 122 L204 122"/>
         <path id="fl-shd" class="dash shd" d="M166 142 L104 186"/>
@@ -664,10 +683,21 @@ HTML = """<!doctype html>
         <rect class="node inv" x="147" y="100" width="66" height="44" rx="10"/>
         <text x="180" y="118" class="lbl">Inverter</text>
         <text x="180" y="134" id="fn-inv" class="w">&mdash;</text>
-        <!-- solar -->
-        <circle class="node sun" cx="180" cy="30" r="26"/>
-        <text x="180" y="26" class="lbl">Solar</text>
-        <text x="180" y="41" id="fn-sun" class="w">&mdash;</text>
+        <!-- solar: a sun that smiles with the sunshine and sleeps at night (drawFlow sets data-mood) -->
+        <g id="fn-sungrp" class="sungrp" data-mood="asleep">
+          <g class="rays" fill="none" stroke="var(--gold)" stroke-width="2.5" stroke-linecap="round">
+            <path d="M180 2v6M180 52v6M152 30h6M202 30h6M160.2 10.2l4.2 4.2M195.6 45.6l4.2 4.2M160.2 49.8l4.2-4.2M195.6 14.4l4.2-4.2"/>
+          </g>
+          <circle class="body" cx="180" cy="30" r="19" fill="var(--gold)" stroke="var(--gold-soft)" stroke-width="2"/>
+          <g class="eyes-open" fill="#2b1d05"><circle cx="173" cy="27" r="2"/><circle cx="187" cy="27" r="2"/></g>
+          <path class="eyes-shut" d="M170.5 27.5q2.5 2.5 5 0M184.5 27.5q2.5 2.5 5 0" fill="none" stroke="#2b1d05" stroke-width="1.8" stroke-linecap="round"/>
+          <path class="smile-big" d="M171 33q9 9 18 0" fill="none" stroke="#2b1d05" stroke-width="2" stroke-linecap="round"/>
+          <path class="smile-small" d="M173.5 34.5q6.5 4 13 0" fill="none" stroke="#2b1d05" stroke-width="2" stroke-linecap="round"/>
+          <circle class="mouth-sleep" cx="180" cy="35.5" r="1.8" fill="#2b1d05"/>
+          <text class="zz lbl" x="201" y="13" style="text-anchor:start">z z</text>
+        </g>
+        <text x="211" y="27" class="lbl" style="text-anchor:start">Solar</text>
+        <text x="211" y="41" id="fn-sun" class="w" style="text-anchor:start">&mdash;</text>
         <!-- battery -->
         <circle class="node bat" cx="50" cy="122" r="31"/>
         <text x="50" y="112" class="lbl">Battery</text>
@@ -718,9 +748,13 @@ HTML = """<!doctype html>
     </div>
     <div class="hero">
       <div class="panel gold">
-        <div class="k">Solar now</div>
+        <div class="k"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> Solar now</div>
         <div class="big" id="pv">&mdash;<em> W</em></div>
-        <div class="row"><span id="pv1">PV1 &mdash;</span><span id="pv2">PV2 &mdash;</span><span id="pvpct"></span></div>
+        <div class="row">
+          <span class="nw"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> <span id="pv1">PV1 &mdash;</span></span>
+          <span class="nw"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> <span id="pv2">PV2 &mdash;</span></span>
+          <span id="pvpct"></span>
+        </div>
       </div>
       <div class="panel green">
         <div class="k">Battery</div>
@@ -755,12 +789,12 @@ HTML = """<!doctype html>
       <div class="kv" id="totals"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
-      <div class="k">Per day: PV (gold, PV2 lighter) and car (green), kWh</div>
+      <div class="k"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> Per day: PV (gold, PV2 lighter) and car (green), kWh</div>
       <div id="chart" class="chart"></div>
       <div class="hint" id="chart-note"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
-      <div class="k">Today, watts through the day</div>
+      <div class="k"><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg> Today, watts through the day</div>
       <div id="today" class="chart"></div>
       <div class="hint" id="today-note"></div>
     </div>
@@ -922,6 +956,10 @@ function drawFlow(s, st) {
     el.style.animationDuration = (a < 15 ? 2 : Math.max(0.35, Math.min(4, 1400 / a))).toFixed(2) + 's';
   };
   wire('fl-sun', pv, false);
+  // The sun's mood: a big grin at 30 % of the rated array or more, a small
+  // smile for a little sun, and asleep when nothing comes in.
+  const strong = rated ? pv >= 0.3 * rated : pv >= 600;
+  $('fn-sungrp').dataset.mood = pv < 15 ? 'asleep' : (strong ? 'happy' : 'ok');
   wire('fl-bat', batt, batt < 0);
   wire('fl-grd', grid, false);
   wire('fl-shd', shed, false);
@@ -1223,9 +1261,11 @@ LOGIN_HTML = """<!doctype html>
     border-radius: 10px; padding: 0.65rem; }
   button { border: 0; border-radius: 999px; padding: 0.7rem; font: inherit; font-weight: 600; background: #d4a017; color: #1a1404; }
   #msg { color: #ff8d8d; font-size: 0.85rem; min-height: 1em; }
+  h1 svg { width: 1.15em; height: 1.15em; vertical-align: -0.14em; margin-right: 0.15em; }
 </style>
+<!--ICONS-->
 <form onsubmit="login(event)">
-  <h1>Shed <span>solar</span></h1>
+  <h1><svg aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
   <input type="password" id="pw" placeholder="Password" autocomplete="current-password" autofocus>
   <button type="submit">Log in</button>
   <div id="msg"></div>
@@ -1240,6 +1280,25 @@ async function login(ev) {
 }
 </script>
 """
+
+# Icons used by both pages, as SVG symbols: a happy sun and a solar panel on a post.
+ICONS = """<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-sun" viewBox="0 0 32 32">
+    <g fill="none" stroke="#d4a017" stroke-width="2.2" stroke-linecap="round">
+      <path d="M16 1.5v4M16 26.5v4M1.5 16h4M26.5 16h4M5.7 5.7l2.9 2.9M23.4 23.4l2.9 2.9M5.7 26.3l2.9-2.9M23.4 8.6l2.9-2.9"/>
+    </g>
+    <circle cx="16" cy="16" r="8.2" fill="#d4a017" stroke="#f0d78c" stroke-width="1.2"/>
+    <circle cx="13" cy="14.5" r="1.1" fill="#2b1d05"/><circle cx="19" cy="14.5" r="1.1" fill="#2b1d05"/>
+    <path d="M12.2 18q3.8 3.6 7.6 0" fill="none" stroke="#2b1d05" stroke-width="1.3" stroke-linecap="round"/>
+  </symbol>
+  <symbol id="i-panel" viewBox="0 0 36 26">
+    <path d="M10 2.5h24l-6 14H4z" fill="#1c3b6e" stroke="#9bb8e8" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M8 7.2h24M6 11.8h24M18 2.5l-6 14M26 2.5l-6 14" fill="none" stroke="#9bb8e8" stroke-width="0.8"/>
+    <path d="M16 16.5v6M11 23h10" fill="none" stroke="#9bb8e8" stroke-width="1.6" stroke-linecap="round"/>
+  </symbol>
+</svg>"""
+HTML = HTML.replace("<!--ICONS-->", ICONS)
+LOGIN_HTML = LOGIN_HTML.replace("<!--ICONS-->", ICONS)
 
 COOKIE = "solar_session"
 LOGIN_LOCK = threading.Lock()  # one guess at a time, one second per wrong guess

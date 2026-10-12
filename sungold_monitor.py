@@ -541,7 +541,8 @@ HTML = """<!doctype html>
     /* Phones: room for the bottom tab bar. The header scrolls, so the notch only needs top padding. */
     padding-bottom: calc(4.6rem + var(--sab));
   }
-  header { padding: calc(1.1rem + var(--sat)) 1rem 0.4rem; }
+  header { padding: calc(1.1rem + var(--sat)) 1rem 0.4rem; display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
+  .btn.small { padding: 0.4rem 0.9rem; font-size: 0.82rem; margin-top: 0.15rem; white-space: nowrap; }
   h1 { margin: 0; font-weight: 600; font-size: 1.45rem; }
   h1 span { color: var(--gold-soft); }
   .sub { color: var(--muted); font-size: 0.85rem; margin-top: 0.2rem; }
@@ -659,8 +660,11 @@ HTML = """<!doctype html>
 </style>
 <!--ICONS-->
 <header>
-  <h1><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
-  <div class="sub">Solar and battery only, never the grid &middot; <span id="stamp">&hellip;</span></div>
+  <div>
+    <h1><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
+    <div class="sub">Solar and battery only, never the grid &middot; <span id="stamp">&hellip;</span></div>
+  </div>
+  <button class="btn ghost small" type="button" onclick="logout()" title="Log out on this device">Log out</button>
 </header>
 <nav>
   <button id="b-live" class="on" onclick="show('live')">Live</button>

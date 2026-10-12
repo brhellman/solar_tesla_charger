@@ -1,0 +1,65 @@
+# Local car control over Bluetooth (Pi Zero near the car)
+
+This replaces the cloud backend. The shed Pi 4 keeps reading the inverter. When it needs to change the car, it opens SSH to a Pi Zero parked within Bluetooth range of the car (about 10 m), and the Zero runs Tesla's official `tesla-control`. Nothing leaves your network, and it keeps working during an internet outage.
+
+The Zero is plug and play: its card is prepared on your computer, it sets itself up on first boot with no internet, and it already trusts the shed Pi. The only hands-on step is the one Tesla requires: tapping your key card on the console once, which you trigger from the dashboard.
+
+## 1. Prepare the Zero's card (on your computer)
+
+0. Any Pi with built-in wireless works: **Pi 3B, 3B+, 3A+, 4, Zero W or Zero 2 W**. A spare Pi 3B is ideal and costs nothing. The original Zero (v1.3, 2015, no "W") has no Wi-Fi or Bluetooth and cannot do this job. The same card works in all of them; "Zero" below just means the Pi at the car.
+1. Write a plain **Raspberry Pi OS Lite 32-bit** image to the card (works on a Zero W and a Zero 2 W). Imager or `dd`, no customisation needed. `prepare_zero_card.sh` does the customising.
+2. Put `tesla-control` in `zero/`, cross-compiled for the Zero. With Go on your computer:
+
+   ```bash
+   git clone --depth 1 https://github.com/teslamotors/vehicle-command
+   cd vehicle-command && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -trimpath -ldflags='-s -w' -o ../zero/tesla-control ./cmd/tesla-control
+   ```
+
+3. Make the keys once, in `zero/` (kept out of the Pi 4's card except the SSH key):
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -f zero/ble_ssh_key          # shed Pi -> Zero
+   openssl ecparam -genkey -name prime256v1 -noout -out zero/private.pem   # car key
+   openssl ec -in zero/private.pem -pubout -out zero/public.pem
+   ```
+
+4. With the card's boot partition mounted:
+
+   ```bash
+   bash zero/prepare_zero_card.sh /run/media/$USER/bootfs "YourWiFi" "its password"
+   ```
+
+   It prints the hostname (`car-zero.local`) and the fallback hotspot password.
+
+5. Re-run `bash prepare_card.sh` on the shed Pi's card too, or copy the folder over SSH and run `install.sh`, so the shed Pi gets `zero/ble_ssh_key` and the pairing buttons.
+
+## 2. What the Zero does on first boot
+
+- installs `tesla-control` with the capability it needs for Bluetooth, and your car key in `~/tesla/`
+- stops `bluetoothd`, because tesla-control needs the adapter to itself
+- unblocks the Bluetooth radio (Pi OS ships it rfkill-blocked) and keeps it unblocked across reboots
+- journal in RAM, Wi-Fi power saving off, hardware and network watchdogs, fallback hotspot `car-zero` (same scheme as the shed Pi; see `RASPBERRY_PI.md`)
+- SSH with keys only: the shed Pi's and your computer's
+
+Progress is in `car-zero-install.log` on the boot partition.
+
+## 3. Pair with the car (once, from the dashboard)
+
+On the shed Pi's dashboard, **Settings → Car connection**, set the SSH host to `YOUR_USER@car-zero.local` and the key path to `/home/YOUR_USER/tesla/private.pem` (the user and host that `prepare_zero_card.sh` printed), enter the VIN, and save. Then, standing at the car with your key card:
+
+0. **Test connection to the Zero**: SSH only, no car involved. It reports the Zero's name and address, whether tesla-control and the car key are in place, that the Bluetooth adapter is there, and its power supply health (the firmware's under-voltage flag) and temperature. A Pi 3B needs a 5 V 2.5 A supply on a short, thick micro-USB cable; a phone charger or a long thin cable gives under-voltage dips that drop the Wi-Fi and Bluetooth. The Pi tab shows the same check as a "Car Pi Zero" row, and once the backend is Bluetooth the charger re-checks every 2 minutes and the Live tab's Car cell turns red with "Zero offline" if the link drops. On the same schedule it asks the car for its charge state (`tesla-control state charge`), so the dashboard shows the car's own charge level and the charger notices a car that is charging without it, or one that did not act on a stop.
+1. **Find the car**: the Zero looks for the car over Bluetooth. If this fails, move the Zero closer or wake the car.
+2. **Pair with car**: tap the key card on the center console when the screen asks.
+3. **Test paired key**: a harmless ping. If it answers, pairing worked.
+4. Set "How the Pi commands the car" to **Bluetooth via tesla-control** and save. The charger switches within 10 seconds. Switching back to Tessie works the same way.
+
+With Bluetooth, the "only at shed" GPS check isn't used, because the car can't be reached over Bluetooth unless it's parked there.
+
+## By hand, if ever needed
+
+```bash
+ssh YOUR_USER@car-zero.local
+tesla-control -ble -vin YOUR_VIN body-controller-state                       # reachable?
+tesla-control -ble -vin YOUR_VIN add-key-request ~/tesla/public.pem owner cloud_key   # pair
+tesla-control -ble -vin YOUR_VIN -key-file ~/tesla/private.pem ping          # key works?
+```

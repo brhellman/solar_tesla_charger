@@ -1,0 +1,1557 @@
+#!/usr/bin/env python3
+"""Local Sungold inverter reader and dashboard for a Raspberry Pi.
+
+Two inverter protocols:
+- srne (default): the Sungold SPH 8K/10K is made by SRNE. Its USB-B port is
+  a CH340 serial converter speaking Modbus RTU at 9600 baud, address 1.
+  Both PV inputs, battery, grid, load and the machine state come from
+  holding registers (SRNE hybrid inverter Modbus protocol V1.7).
+- pi30: Voltronic-style inverters (QPIGS/QMOD) over USB HID (/dev/hidraw0)
+  or RS232 at 2400 baud.
+
+Writes live_watts.json to tmpfs for charger.py, and serves a LAN dashboard
+where the battery policy can be changed. No Solar Assistant, no cloud.
+
+Grid use is read from the inverter itself: the machine state says whether
+the output is on battery (B) or passing the grid through (L), and the mains
+charge current says whether the grid is charging the battery.
+"""
+
+from __future__ import annotations
+
+import atexit
+import getpass
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import history
+import pi
+from common import (
+    AUTH_PATH,
+    BATTERY_MODES,
+    CONFIG_PATH,
+    SESSION_DAYS,
+    INVERTER_STATE_PATH,
+    LIVE_PATH,
+    LOG_PATH,
+    NUMERIC_SETTINGS,
+    PAUSE_PATH,
+    SETTINGS_PATH,
+    STATUS_PATH,
+    apply_config_update,
+    array_watts,
+    check_password,
+    check_session,
+    config_payload,
+    list_ports,
+    load_config,
+    load_json,
+    load_settings,
+    make_session,
+    new_password,
+    sd_notify,
+    set_password,
+    tail_lines,
+    validate_settings,
+    write_json_atomic,
+)
+
+HTTP_BIND = os.environ.get("SUNGOLD_HTTP_BIND", "0.0.0.0")
+HTTP_PORT = int(os.environ.get("SUNGOLD_HTTP_PORT", "8080"))
+MQTT_ENABLED = os.environ.get("SUNGOLD_MQTT", "0") == "1"
+MQTT_HOST = os.environ.get("SUNGOLD_MQTT_HOST", "127.0.0.1")
+MQTT_PORT = int(os.environ.get("SUNGOLD_MQTT_PORT", "1883"))
+TOPIC = os.environ.get("SUNGOLD_TOPIC", "solar_assistant/inverter_1")
+
+MODES = {"P": "power on", "S": "standby", "L": "line (grid)", "B": "battery", "F": "fault", "H": "power saving"}
+
+# SRNE machine state (register 0x0210) -> name and the PI30-style letter the
+# charger understands: B = load on the battery/PV, L = load on the grid.
+SRNE_STATES = {
+    0: ("power-up delay", "P"),
+    1: ("standby", "S"),
+    2: ("initialising", "P"),
+    3: ("soft start", "P"),
+    4: ("line (grid)", "L"),
+    5: ("battery", "B"),
+    6: ("switching to grid", "L"),
+    7: ("switching to battery", "B"),
+    8: ("battery activate", "S"),
+    9: ("shut down by user", "S"),
+    10: ("fault", "F"),
+}
+SRNE_CHARGE_STATES = {0: "not charging", 1: "quick charge", 2: "constant voltage", 3: "boost", 4: "float", 6: "Li activate"}
+
+
+# ---------------------------------------------------------------- SRNE Modbus RTU
+
+
+def crc16_modbus(data: bytes) -> bytes:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
+    return struct.pack("<H", crc)
+
+
+class ModbusError(RuntimeError):
+    pass
+
+
+class SrneInverter:
+    """Sungold SPH / SRNE ASF over the USB-B port: Modbus RTU, 9600 8N1, function 3.
+
+    The firmware wants a short quiet gap between requests and does not answer
+    at all (no exception) for some register spans, so every block is read on
+    its own with a retry.
+
+    The inverter's built-in CH340 stalls its USB read endpoint every few
+    seconds ("urb stopped: -32" in the kernel log). The kernel then reads
+    nothing more from that open file, so the port is reopened before every
+    poll and between retries; opening is cheap and always clears it.
+    """
+
+    def __init__(self, port: str, address: int = 1, baud: int = 9600) -> None:
+        self.port = port
+        self.address = address
+        self.baud = baud
+        self.ser: Any = None
+        self.pv2_supported = True
+        self.l2_supported = True
+        self.l2_note = ""
+
+    def open(self) -> None:
+        import serial
+
+        self.ser = serial.Serial(self.port, self.baud, timeout=0.1, write_timeout=1)
+
+    def close(self) -> None:
+        if self.ser is not None:
+            self.ser.close()
+            self.ser = None
+
+    def reopen(self) -> None:
+        self.close()
+        self.open()
+
+    def read(self, start: int, count: int, retries: int = 2) -> tuple[int, ...]:
+        if self.ser is None:
+            self.open()
+        request = struct.pack(">BBHH", self.address, 3, start, count)
+        request += crc16_modbus(request)
+        want = 5 + 2 * count
+        last = "no reply"
+        for attempt in range(retries + 1):
+            if attempt:
+                self.reopen()  # a stalled USB read pipe only recovers on reopen
+            time.sleep(0.05)  # inter-frame silence the SRNE firmware needs
+            self.ser.reset_input_buffer()
+            self.ser.write(request)
+            self.ser.flush()
+            buf = b""
+            deadline = time.monotonic() + 0.8
+            while time.monotonic() < deadline and len(buf) < want:
+                buf += self.ser.read(want - len(buf))
+                if len(buf) >= 5 and buf[1] & 0x80:
+                    break
+            if len(buf) >= 5 and buf[1] & 0x80 and buf[:5][-2:] == crc16_modbus(buf[:3]):
+                raise ModbusError(f"exception {buf[2]} reading 0x{start:04X}x{count}")
+            if len(buf) == want and buf[-2:] == crc16_modbus(buf[:-2]) and buf[0] == self.address:
+                return struct.unpack(f">{count}H", buf[3:-2])
+            last = f"{len(buf)} bytes {buf[:12].hex(' ')}" if buf else "no reply"
+        raise ModbusError(f"0x{start:04X}x{count}: {last}")
+
+    def poll(self) -> dict[str, Any]:
+        self.reopen()
+        # Block A: battery, PV1, charge state, PV2 (0x0100-0x0111).
+        try:
+            a = self.read(0x0100, 18 if self.pv2_supported else 15)
+        except ModbusError as exc:
+            if self.pv2_supported and "exception 2" in str(exc):
+                self.pv2_supported = False  # single-MPPT firmware
+                a = self.read(0x0100, 15)
+            else:
+                raise
+        machine = self.read(0x0210, 1)[0]
+        b = self.read(0x0212, 14)  # bus, grid, inverter output, load (L1), mains charge current
+        l2: tuple[int, ...] = ()
+        if self.l2_supported:
+            try:
+                l2 = self.read(0x022A, 13)
+                self.l2_note = ""
+            except ModbusError as exc:
+                self.l2_note = f"L2 leg not reported ({exc})"[:120]
+                if "exception" in str(exc):
+                    self.l2_supported = False
+        return parse_srne(a, machine, b, l2, self.pv2_supported)
+
+
+def _signed(value: int) -> int:
+    return value - 0x10000 if value & 0x8000 else value
+
+
+def parse_srne(a: tuple[int, ...], machine: int, b: tuple[int, ...], l2: tuple[int, ...], pv2: bool = True) -> dict[str, Any]:
+    """Register blocks -> the same state dict parse_qpigs makes.
+
+    a: 0x0100.. SOC, batt V*10, batt A*10 (signed, + = charging), temps, load DC,
+       PV1 V*10, A*10, W, -, charge state, min/max, charge W, PV2 V*10, A*10, W
+    b: 0x0212.. bus V*10, grid V*10, A*10, Hz*100, out V*10, A*10, Hz*100,
+       load A*10, -, load W, load VA, -, mains charge A*10, load %
+    l2: 0x022A.. grid V L2, -, out V L2, -, out A L2, -, load A L2, -, load W L2, -, load VA L2, -, load % L2
+    """
+    soc = a[0] & 0xFF
+    batt_v = a[1] * 0.1
+    batt_a = _signed(a[2]) * 0.1
+    pv1_v, pv1_a, pv1_w = a[7] * 0.1, a[8] * 0.1, float(a[9])
+    charge_state = a[11]
+    charge_w = float(a[14])  # total battery charge power, PV and mains
+    if pv2 and len(a) >= 18:
+        pv2_v, pv2_a, pv2_w = a[15] * 0.1, a[16] * 0.1, float(a[17])
+    else:
+        pv2_v = pv2_a = pv2_w = None
+    name, letter = SRNE_STATES.get(machine, (f"state {machine}", "S"))
+    grid_v, grid_a = b[1] * 0.1, b[2] * 0.1
+    out_v = b[4] * 0.1
+    load_w = float(b[9]) + (float(l2[8]) if len(l2) >= 13 else 0.0)
+    mains_charge_a = b[12] * 0.1
+    # The Sungold firmware sits in "state 3" while inverting normally, so the
+    # state number is not trusted for the grid rule. Measured grid current and
+    # mains charge current are: the grid is in use when it carries power.
+    ac_charging = mains_charge_a > 0.5 and grid_v > 50
+    grid_w = grid_v * grid_a
+    grid_to_batt = mains_charge_a * batt_v if ac_charging else 0.0
+    line_mode = grid_w - grid_to_batt > 50  # grid power beyond battery charging = load on the grid
+    if machine == 10:
+        letter = "F"
+    elif line_mode:
+        letter = "L"
+    elif out_v > 80:
+        letter = "B"  # output live and the grid carrying nothing: load on PV/battery
+    else:
+        letter = "S"
+    if letter in ("B", "L", "F"):
+        name = {"B": "battery", "L": "line (grid)", "F": "fault"}[letter]
+    grid_import = max(grid_w, grid_to_batt + (load_w if line_mode else 0.0))
+    # Battery current sign differs between firmwares (this one reports charging
+    # as negative), so charging is taken from the charge power register.
+    if charge_w > 0:
+        charge_amps, discharge_amps = charge_w / batt_v if batt_v > 1 else 0.0, 0.0
+    else:
+        charge_amps, discharge_amps = 0.0, abs(batt_a)
+    pv_w = pv1_w + (pv2_w or 0.0)
+    return {
+        "pv_watts": max(0.0, pv_w),
+        "pv1_watts": max(0.0, pv1_w),
+        "pv1_voltage": pv1_v,
+        "pv1_current": pv1_a,
+        "pv2_watts": None if pv2_w is None else max(0.0, pv2_w),
+        "pv2_voltage": pv2_v,
+        "pv2_current": pv2_a,
+        "pv2_status": "ok" if pv2_w is not None else "single-MPPT firmware",
+        "battery_soc": soc if 0 < soc <= 100 else None,
+        "battery_volts": batt_v,
+        "load_watts": load_w,
+        "grid_import_watts": grid_import,
+        "grid_active": line_mode or ac_charging,
+        "inverter_mode": letter,
+        "inverter_mode_name": name,
+        "ac_charging": ac_charging,
+        "grid_voltage": grid_v,
+        "battery_charge_amps": charge_amps,
+        "battery_discharge_amps": discharge_amps,
+        "status_bits": f"state {machine} charge {SRNE_CHARGE_STATES.get(charge_state, charge_state)} load {b[13]}% out {out_v:.0f}V grid {grid_w:.0f}W",
+        "output_voltage": out_v,
+        "grid_watts": grid_w,
+        "charge_watts": charge_w,
+        "load_l1_watts": float(b[9]),
+        "load_l2_watts": float(l2[8]) if len(l2) >= 13 else None,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "time_epoch": time.time(),
+    }
+
+
+# ---------------------------------------------------------------- Voltronic PI30
+
+
+def crc16_xmodem(data: bytes) -> int:
+    """CRC-16/XMODEM, which is what Voltronic PI30 firmware uses."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) if crc & 0x8000 else (crc << 1)
+            crc &= 0xFFFF
+    return crc
+
+
+def crc_bytes(data: bytes) -> bytes:
+    crc = crc16_xmodem(data)
+    out = bytearray([(crc >> 8) & 0xFF, crc & 0xFF])
+    # PI30 bumps CRC bytes that would collide with '(', CR or LF.
+    for i, value in enumerate(out):
+        if value in (0x28, 0x0D, 0x0A):
+            out[i] = value + 1
+    return bytes(out)
+
+
+def build_command(cmd: str) -> bytes:
+    raw = cmd.encode("ascii")
+    return raw + crc_bytes(raw) + b"\r"
+
+
+def check_reply(cmd: str, reply: bytes, check_crc: bool = True) -> str:
+    """Return the text between '(' and the CRC, or raise."""
+    reply = reply.replace(b"\x00", b"")
+    if b"\r" not in reply or b"(" not in reply:
+        raise RuntimeError(f"no reply to {cmd}: {reply[:40]!r}")
+    frame = reply[reply.index(b"(") : reply.index(b"\r")]
+    if frame.startswith(b"(NAK"):
+        raise RuntimeError(f"inverter refused {cmd} (NAK)")
+    body, crc = frame[:-2], frame[-2:]
+    if check_crc and crc_bytes(body) != crc:
+        raise RuntimeError(f"bad CRC on {cmd} reply; turn off the CRC check in Settings if this firmware never sends one")
+    return body[1:].decode("ascii", errors="replace")
+
+
+def parse_qpigs(payload: str, mode: str | None) -> dict[str, Any]:
+    """PI30 QPIGS fields:
+    0 grid V, 1 grid Hz, 2 out V, 3 out Hz, 4 out VA, 5 out W, 6 load %, 7 bus V,
+    8 batt V, 9 batt charge A, 10 batt %, 11 temp, 12 PV A, 13 PV V, 14 SCC V,
+    15 batt discharge A, 16 status bits b7..b0, 17-18 misc, 19 PV charging W
+    """
+    parts = payload.split()
+    if len(parts) < 17:
+        raise ValueError(f"short QPIGS ({len(parts)} fields): {payload[:80]}")
+
+    def f(i: int) -> float:
+        try:
+            return float(parts[i])
+        except (IndexError, ValueError):
+            return 0.0
+
+    grid_v, out_w, batt_v, charge_a, soc = f(0), f(5), f(8), f(9), f(10)
+    pv_a, pv_v = f(12), f(13)
+    pv_w = f(19) if len(parts) > 19 else 0.0
+    if pv_w <= 0 and pv_v > 20 and pv_a > 0:
+        pv_w = pv_v * pv_a
+    flags = parts[16]
+    ac_charging = len(flags) == 8 and flags[7] == "1"  # b0: utility is charging the battery
+
+    line_mode = mode == "L"
+    if line_mode:
+        grid_import = out_w  # output is the grid passed through
+    elif ac_charging:
+        grid_import = max(1.0, charge_a * batt_v)
+    else:
+        grid_import = 0.0
+
+    return {
+        "pv_watts": max(0.0, pv_w),  # all inputs; QPIGS2 adds PV2 to this in the loop
+        "pv1_watts": max(0.0, pv_w),
+        "pv1_voltage": pv_v,
+        "pv1_current": pv_a,
+        "pv2_watts": None,  # filled in from QPIGS2 when the inverter answers it
+        "pv2_voltage": None,
+        "pv2_current": None,
+        "pv2_status": "",
+        "battery_soc": soc if 0 < soc <= 100 else None,
+        "battery_volts": batt_v,
+        "load_watts": out_w,
+        "grid_import_watts": grid_import,
+        "grid_active": line_mode or ac_charging,
+        "inverter_mode": mode,
+        "inverter_mode_name": MODES.get(mode or "", "unknown"),
+        "ac_charging": ac_charging,
+        "grid_voltage": grid_v,
+        "battery_charge_amps": charge_a,
+        "battery_discharge_amps": f(15),
+        "status_bits": flags,
+        "time": datetime.now().isoformat(timespec="seconds"),
+        "time_epoch": time.time(),
+    }
+
+
+def find_port(protocol: str = "srne") -> str | None:
+    """SRNE: the USB-B port is a serial converter. PI30: USB-B HID first, then serial."""
+    order = ("/dev/ttyUSB", "/dev/ttyACM") if protocol == "srne" else ("/dev/hidraw", "/dev/ttyUSB", "/dev/ttyACM")
+    for prefix in order:
+        for port in list_ports():
+            if port.startswith(prefix):
+                return port
+    return None
+
+
+def parse_qpigs2(payload: str) -> dict[str, float]:
+    """PI30 QPIGS2 on dual-MPPT firmware: PV2 current A, PV2 voltage V, PV2 charging W (then extras)."""
+    parts = payload.split()
+    if len(parts) < 2:
+        raise ValueError(f"short QPIGS2: {payload[:40]}")
+    try:
+        pv_a, pv_v = float(parts[0]), float(parts[1])
+        pv_w = float(parts[2]) if len(parts) > 2 else 0.0
+    except ValueError:
+        raise ValueError(f"odd QPIGS2 reply: {payload[:40]}") from None
+    if pv_w <= 0 and pv_v > 20 and pv_a > 0:
+        pv_w = pv_v * pv_a
+    return {"pv2_watts": max(0.0, pv_w), "pv2_voltage": pv_v, "pv2_current": pv_a}
+
+
+class Inverter:
+    """USB-B (HID, 8-byte reports) or RS232 serial at 2400 baud."""
+
+    def __init__(self, port: str, check_crc: bool = True) -> None:
+        self.port = port
+        self.check_crc = check_crc
+        self.hid = port.startswith("/dev/hidraw")
+        self.fd: int | None = None
+        self.ser: Any = None
+
+    def open(self) -> None:
+        if self.hid:
+            self.fd = os.open(self.port, os.O_RDWR | os.O_NONBLOCK)
+        else:
+            import serial
+
+            self.ser = serial.Serial(self.port, 2400, timeout=0.2)
+
+    def query(self, cmd: str) -> str:
+        if self.fd is None and self.ser is None:
+            self.open()
+        frame = build_command(cmd)
+        buf = b""
+        deadline = time.monotonic() + 3
+        if self.hid:
+            assert self.fd is not None
+            try:
+                while os.read(self.fd, 64):  # drop anything stale
+                    pass
+            except BlockingIOError:
+                pass
+            for i in range(0, len(frame), 8):
+                os.write(self.fd, frame[i : i + 8].ljust(8, b"\x00"))
+            # select() wakes the moment a report arrives, instead of polling.
+            while b"\r" not in buf:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.fd], [], [], remaining)[0]:
+                    break
+                try:
+                    chunk = os.read(self.fd, 64)
+                except BlockingIOError:
+                    continue
+                if not chunk:  # EOF: the cable was pulled
+                    raise RuntimeError(f"{self.port} closed (cable unplugged?)")
+                buf += chunk
+        else:
+            self.ser.reset_input_buffer()
+            self.ser.write(frame)
+            while time.monotonic() < deadline and b"\r" not in buf:
+                buf += self.ser.read(128)
+        return check_reply(cmd, buf, self.check_crc)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+        if self.ser is not None:
+            self.ser.close()
+            self.ser = None
+
+
+class Mqtt:
+    """Optional, for Home Assistant. One long-lived connection, not one per reading."""
+
+    def __init__(self) -> None:
+        import paho.mqtt.client as mqtt
+
+        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client.connect_async(MQTT_HOST, MQTT_PORT, keepalive=60)
+        self.client.loop_start()
+
+    def publish(self, state: dict[str, Any]) -> None:
+        for key, field in (
+            ("pv_power", "pv_watts"),
+            ("battery_state_of_charge", "battery_soc"),
+            ("battery_voltage", "battery_volts"),
+            ("load_power", "load_watts"),
+            ("grid_power", "grid_import_watts"),
+        ):
+            if state.get(field) is not None:
+                self.client.publish(f"{TOPIC}/{key}/state", str(round(float(state[field]), 1)))
+
+
+LIVE_KEYS = (
+    "pv_watts", "battery_soc", "battery_volts", "load_watts",
+    "grid_import_watts", "grid_active", "inverter_mode", "time_epoch",
+)  # fmt: skip
+
+
+def write_files(state: dict[str, Any]) -> None:
+    write_json_atomic(LIVE_PATH, {k: state.get(k) for k in LIVE_KEYS})
+    write_json_atomic(INVERTER_STATE_PATH, state, indent=None)
+
+
+# ---------------------------------------------------------------- dashboard
+
+HTML = """<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Shed Solar</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --ink: #e8eef8; --muted: #93a4c3; --blue-deep: #0c2340;
+    --gold: #d4a017; --gold-soft: #f0d78c; --green-bright: #3ecf7a; --red: #ff8d8d;
+    --card: rgba(14, 32, 58, 0.78);
+    --sat: env(safe-area-inset-top, 0px);     /* iPhone notch, in Home Screen mode */
+    --sab: env(safe-area-inset-bottom, 0px);  /* iPhone home indicator */
+    --wrap: 980px;
+    color-scheme: dark;  /* native selects, number spinners and pickers in dark */
+    accent-color: var(--gold);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background:
+      radial-gradient(700px 400px at 0% 0%, rgba(30, 77, 140, 0.5), transparent 60%),
+      radial-gradient(500px 300px at 100% 0%, rgba(212, 160, 23, 0.16), transparent 50%),
+      var(--blue-deep);
+    /* Phones: room for the bottom tab bar. The header scrolls, so the notch only needs top padding. */
+    padding-bottom: calc(4.6rem + var(--sab));
+  }
+  header { padding: calc(1.1rem + var(--sat)) 1rem 0.4rem; }
+  h1 { margin: 0; font-weight: 600; font-size: 1.45rem; }
+  h1 span { color: var(--gold-soft); }
+  .sub { color: var(--muted); font-size: 0.85rem; margin-top: 0.2rem; }
+  /* Phones: tabs at the bottom, in thumb reach, like a native app. */
+  nav {
+    display: flex; justify-content: center; gap: 0.4rem; z-index: 2;
+    position: fixed; left: 0; right: 0; bottom: 0; padding: 0.55rem 1rem calc(0.55rem + var(--sab));
+    background: rgba(12,35,64,0.92); border-top: 1px solid rgba(255,255,255,0.08);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  }
+  nav button {
+    flex: 1; max-width: 232px; border: 1px solid rgba(212,160,23,0.35); background: transparent; cursor: pointer;
+    color: var(--gold-soft); border-radius: 999px; padding: 0.6rem 0.4rem; font-size: 0.9rem; font-weight: 600;
+    transition: background 0.15s; -webkit-tap-highlight-color: transparent;
+  }
+  nav button:hover { background: rgba(212,160,23,0.14); }
+  nav button.on { background: var(--gold); color: #1a1404; border-color: var(--gold); }
+  @media (max-width: 430px) { nav button { font-size: 0.82rem; padding: 0.6rem 0.15rem; } }
+  @media (min-width: 700px) {
+    /* Laptops: tabs under the title, sticky at the top. */
+    body { padding-bottom: 0; }
+    nav { position: sticky; top: 0; bottom: auto; padding: 0.6rem 1rem 0.2rem; border-top: 0; background: rgba(12,35,64,0.9); }
+  }
+  header, main, footer { max-width: var(--wrap); margin-left: auto; margin-right: auto; }
+  main { padding: 0.8rem 1rem 2rem; }
+  .view { display: none; } .view.on { display: block; }
+  .hero { display: grid; grid-template-columns: 1fr; gap: 0.75rem; margin-bottom: 0.75rem; }
+  @media (min-width: 700px) { .hero { grid-template-columns: 1.3fr 1fr; } }
+  .panel { background: var(--card); border: 1px solid rgba(255,255,255,0.06); border-radius: 16px; padding: 1rem 1.05rem; }
+  .panel.gold { border-top: 3px solid var(--gold); }
+  .panel.green { border-top: 3px solid var(--green-bright); }
+  .panel.blue { border-top: 3px solid #4c8dff; }
+  .k { color: var(--muted); font-size: 0.75rem; letter-spacing: 0.06em; text-transform: uppercase; }
+  .big { font-size: 2.4rem; font-weight: 600; line-height: 1.1; margin: 0.25rem 0; font-variant-numeric: tabular-nums; }
+  .big em { font-style: normal; font-size: 1rem; color: var(--muted); }
+  @media (min-width: 700px) { .big { font-size: 3rem; } .value { font-size: 1.6rem; } }
+  .row { display: flex; gap: 1rem; color: var(--muted); font-size: 0.88rem; flex-wrap: wrap; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem; }
+  @media (min-width: 700px) { .grid { grid-template-columns: repeat(4, 1fr); } }
+  .value { font-size: 1.35rem; margin-top: 0.3rem; font-weight: 600; }
+  .ok { color: var(--green-bright); } .bad { color: var(--red); }
+  .reason { margin-top: 0.75rem; font-size: 0.85rem; color: var(--muted); word-break: break-word; }
+  pre { white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; background: rgba(0,0,0,0.25);
+        border-radius: 12px; padding: 0.8rem; max-height: 60vh; overflow: auto; margin: 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+  th, td { text-align: left; padding: 0.45rem 0.3rem; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  th { color: var(--muted); font-weight: 500; }
+  form { display: grid; gap: 0.8rem; }
+  label { display: grid; gap: 0.3rem; font-size: 0.88rem; }
+  input, select { font: inherit; color: var(--ink); background: rgba(0,0,0,0.3);
+    border: 1px solid rgba(255,255,255,0.15); border-radius: 10px; padding: 0.55rem 0.6rem; width: 100%; }
+  input:focus-visible, select:focus-visible, button:focus-visible {
+    outline: 2px solid var(--gold-soft); outline-offset: 2px; border-color: var(--gold); }
+  .fields { display: grid; gap: 0.8rem; grid-template-columns: 1fr; }
+  @media (min-width: 700px) { .fields { grid-template-columns: 1fr 1fr; } }
+  .btn { border: 0; border-radius: 999px; padding: 0.65rem 1.2rem; font: inherit; font-weight: 600;
+    background: var(--gold); color: #1a1404; cursor: pointer; transition: filter 0.15s; }
+  .btn:hover { filter: brightness(1.1); }
+  h3 { margin: 1rem 0 0.5rem; font-size: 0.8rem; color: var(--gold-soft); letter-spacing: 0.06em; text-transform: uppercase; }
+  .btn.ghost { background: transparent; color: var(--gold-soft); border: 1px solid rgba(212,160,23,0.5); }
+  .hint { color: var(--muted); font-size: 0.8rem; }
+  .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem 1rem; margin-top: 0.7rem; }
+  @media (min-width: 700px) { .kv { grid-template-columns: repeat(3, 1fr); } }
+  .kv .v { font-weight: 600; margin-top: 0.15rem; word-break: break-word; }
+  .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.7rem; }
+  .btn.danger { color: var(--red); border-color: rgba(255,141,141,0.5); }
+  a.btn { text-decoration: none; display: inline-block; }
+  .chips .btn { padding: 0.45rem 0.9rem; font-size: 0.85rem; }
+  .chips .btn.on { background: var(--gold); color: #1a1404; border-color: var(--gold); }
+  .chart { margin-top: 0.6rem; }
+  .chart svg { width: 100%; height: auto; display: block; }
+  .chart text { fill: var(--muted); font-size: 11px; }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  .nw { white-space: nowrap; }
+  @media (max-width: 699px) { .wide { display: none; } }
+  code { font-size: 0.85em; color: var(--gold-soft); }
+  footer { padding: 0 1rem 1.4rem; color: var(--muted); font-size: 0.78rem; }
+  /* Power flow picture: dashes travel along each wire at a speed set by the watts. */
+  .flow { padding: 0.6rem 0.4rem 0.2rem; }
+  .flow svg { width: 100%; height: auto; display: block; max-height: 320px; margin: 0 auto; }
+  .flow .wire { fill: none; stroke-width: 2.5; stroke-linecap: round; stroke: rgba(255,255,255,0.12); }
+  .flow .dash { fill: none; stroke-width: 3.5; stroke-linecap: round; stroke-dasharray: 5 11;
+    animation: flow 2s linear infinite; opacity: 0; transition: opacity 0.6s; }
+  .flow .dash.live { opacity: 1; }
+  .flow .dash.back { animation-direction: reverse; }
+  @keyframes flow { to { stroke-dashoffset: -16; } }
+  .flow .node { fill: rgba(14, 32, 58, 0.95); stroke-width: 2.5; }
+  .flow text { fill: var(--ink); font-size: 11px; text-anchor: middle; font-weight: 600; }
+  .flow text.w { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+  .flow text.lbl { fill: var(--muted); font-weight: 500; font-size: 9.5px; letter-spacing: 0.02em; text-transform: uppercase; }
+  .flow text.off { fill: var(--muted); font-weight: 500; }
+  .flow .sun { stroke: var(--gold); } .flow .bat { stroke: var(--green-bright); } .flow .grd { stroke: var(--red); }
+  .flow .shd { stroke: #4c8dff; } .flow .carn { stroke: #c08cff; } .flow .inv { stroke: rgba(255,255,255,0.35); }
+  .flow .dash.sun { stroke: var(--gold); } .flow .dash.bat { stroke: var(--green-bright); } .flow .dash.grd { stroke: var(--red); }
+  .flow .dash.shd { stroke: #4c8dff; } .flow .dash.carn { stroke: #c08cff; }
+  @media (prefers-reduced-motion: reduce) { .flow .dash { animation: none; stroke-dasharray: none; stroke-width: 2.5; } }
+</style>
+<header>
+  <h1>Shed <span>solar</span></h1>
+  <div class="sub">Solar and battery only, never the grid &middot; <span id="stamp">&hellip;</span></div>
+</header>
+<nav>
+  <button id="b-live" class="on" onclick="show('live')">Live</button>
+  <button id="b-stats" onclick="show('stats')">Stats</button>
+  <button id="b-settings" onclick="show('settings')">Settings</button>
+  <button id="b-logs" onclick="show('logs')">Logs</button>
+  <button id="b-pi" onclick="show('pi')">Pi</button>
+</nav>
+<main>
+  <section id="live" class="view on">
+    <div class="panel flow" style="margin-bottom:0.75rem" aria-label="Where the power is going right now">
+      <svg viewBox="0 0 360 242" role="img">
+        <!-- wires: solar down, battery left, grid right, shed and car below -->
+        <path class="wire" d="M180 56 L180 98"/>
+        <path class="wire" d="M156 122 L81 122"/>
+        <path class="wire" d="M204 122 L282 122"/>
+        <path class="wire" d="M166 142 L104 186"/>
+        <path class="wire" d="M194 142 L222 194"/>
+        <path id="fl-sun" class="dash sun" d="M180 56 L180 98"/>
+        <path id="fl-bat" class="dash bat" d="M156 122 L81 122"/>
+        <path id="fl-grd" class="dash grd" d="M282 122 L204 122"/>
+        <path id="fl-shd" class="dash shd" d="M166 142 L104 186"/>
+        <path id="fl-car" class="dash carn" d="M194 142 L222 194"/>
+        <!-- inverter in the middle -->
+        <rect class="node inv" x="147" y="100" width="66" height="44" rx="10"/>
+        <text x="180" y="118" class="lbl">Inverter</text>
+        <text x="180" y="134" id="fn-inv" class="w">&mdash;</text>
+        <!-- solar -->
+        <circle class="node sun" cx="180" cy="30" r="26"/>
+        <text x="180" y="26" class="lbl">Solar</text>
+        <text x="180" y="41" id="fn-sun" class="w">&mdash;</text>
+        <!-- battery -->
+        <circle class="node bat" cx="50" cy="122" r="31"/>
+        <text x="50" y="112" class="lbl">Battery</text>
+        <text x="50" y="126" id="fn-bat" class="w">&mdash;</text>
+        <text x="50" y="139" id="fn-soc" class="lbl"></text>
+        <!-- grid -->
+        <circle class="node grd" cx="310" cy="122" r="28"/>
+        <text x="310" y="118" class="lbl">Grid</text>
+        <text x="310" y="133" id="fn-grd" class="w">&mdash;</text>
+        <!-- shed and car -->
+        <circle class="node shd" cx="88" cy="208" r="26"/>
+        <text x="88" y="205" class="lbl">Shed</text>
+        <text x="88" y="219" id="fn-shd" class="w">&mdash;</text>
+        <!-- the car: a Tesla, nose to the right, charge port in the rear quarter where the wire lands -->
+        <g id="fn-cargrp" transform="translate(275 203)">
+          <ellipse cx="0" cy="22" rx="60" ry="3.5" fill="rgba(0,0,0,0.5)"/>
+          <!-- body: short low nose, long raked windshield, one continuous fastback arc to a tall tail -->
+          <path d="M57 10 L59 4 Q60 -1 56 -3 L30 -7.5 Q27 -8 24 -10.5 L8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11 L-55 -6 Q-58 -3 -58 3 L-57 10 Z"
+                fill="#1b1c20" stroke="#3a3c44" stroke-width="1"/>
+          <path d="M8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11" fill="none" stroke="#4d5059" stroke-width="1.1"/>
+          <!-- glass -->
+          <path d="M26 -9 L9 -19.5 Q2 -22.5 -8 -22.5 L-16 -22.5 Q-34 -21.5 -47 -10.5 Z" fill="#272b34"/>
+          <path d="M-10 -9.5 L-11 -22" stroke="#1b1c20" stroke-width="1.8"/>
+          <path d="M-33 -9.8 L-36 -21" stroke="#1b1c20" stroke-width="1.6"/>
+          <path d="M27 -9.2 L-48 -10.2" stroke="#30333b" stroke-width="0.9"/>
+          <!-- mirror, door seams, flush handles, character line -->
+          <path d="M26 -9.5 Q29 -10.5 30 -8.5 L27 -8 Z" fill="#2a2c33"/>
+          <path d="M-12 -8.5 L-13 9" stroke="#2a2c33" stroke-width="0.8"/>
+          <path d="M-36 -9 L-37 9" stroke="#2a2c33" stroke-width="0.8"/>
+          <rect x="-3" y="-4.8" width="8" height="1.4" rx="0.7" fill="#3f424a"/>
+          <rect x="-28" y="-4.8" width="8" height="1.4" rx="0.7" fill="#3f424a"/>
+          <path d="M50 1 Q0 -1 -50 1" fill="none" stroke="#2c2e35" stroke-width="0.8"/>
+          <!-- lights -->
+          <path d="M59 -1.5 L50 -4.5 L49 -1.5 Z" fill="#f4f0dc"/>
+          <path d="M-57 -6 L-50 -10 L-49 -7.5 L-56 -3.5 Z" fill="#ff5252"/>
+          <!-- wheels in their arches -->
+          <circle cx="37" cy="9" r="12.5" fill="#10203a"/>
+          <circle cx="-37" cy="9" r="12.5" fill="#10203a"/>
+          <circle cx="37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
+          <circle cx="37" cy="10" r="6.2" fill="#30333b"/><circle cx="37" cy="10" r="4.6" fill="#262930"/><circle cx="37" cy="10" r="1.5" fill="#15161a"/>
+          <circle cx="-37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
+          <circle cx="-37" cy="10" r="6.2" fill="#30333b"/><circle cx="-37" cy="10" r="4.6" fill="#262930"/><circle cx="-37" cy="10" r="1.5" fill="#15161a"/>
+          <!-- charge port, lit while charging -->
+          <circle id="fn-port" cx="-52" cy="-3" r="2.6" fill="#c08cff" opacity="0.25"/>
+        </g>
+        <text x="275" y="237" id="fn-car" class="w">&mdash;</text>
+      </svg>
+    </div>
+    <div class="hero">
+      <div class="panel gold">
+        <div class="k">Solar now</div>
+        <div class="big" id="pv">&mdash;<em> W</em></div>
+        <div class="row"><span id="pv1">PV1 &mdash;</span><span id="pv2">PV2 &mdash;</span><span id="pvpct"></span></div>
+      </div>
+      <div class="panel green">
+        <div class="k">Battery</div>
+        <div class="big" id="batt">&mdash;<em> V</em></div>
+        <div class="row"><span id="soc">SOC &mdash;</span><span id="bflow"></span></div>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="panel blue"><div class="k">Load</div><div class="value" id="load">&mdash;</div></div>
+      <div class="panel"><div class="k">Grid</div><div class="value" id="grid">&mdash;</div></div>
+      <div class="panel"><div class="k">Inverter</div><div class="value" id="mode">&mdash;</div></div>
+      <div class="panel"><div class="k">Car</div><div class="value" id="car">&mdash;</div></div>
+    </div>
+    <div class="panel" style="margin-top:0.75rem">
+      <div class="row" style="justify-content:space-between; align-items:center">
+        <span><span class="k">Controller</span> &nbsp;<span id="ctl">&mdash;</span></span>
+        <button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button>
+      </div>
+      <div class="reason" id="reason"></div>
+    </div>
+  </section>
+  <section id="stats" class="view">
+    <div class="row chips" id="ranges" style="margin-bottom:0.75rem">
+      <button class="btn ghost" data-days="7">7 days</button>
+      <button class="btn ghost" data-days="30">30 days</button>
+      <button class="btn ghost" data-days="92">3 months</button>
+      <button class="btn ghost" data-days="366">Year</button>
+      <button class="btn ghost" data-days="0">All</button>
+    </div>
+    <div class="panel gold" style="margin-bottom:0.75rem">
+      <div class="k" id="tot-title">Totals</div>
+      <div class="kv" id="totals"></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k">Per day: PV (gold, PV2 lighter) and car (green), kWh</div>
+      <div id="chart" class="chart"></div>
+      <div class="hint" id="chart-note"></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k">Today, watts through the day</div>
+      <div id="today" class="chart"></div>
+      <div class="hint" id="today-note"></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k" id="tbl-title">Days</div>
+      <div style="overflow-x:auto; margin-top:0.5rem"><table id="days"><thead><tr>
+        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+    <div class="panel">
+      <div class="k">Download for a spreadsheet</div>
+      <div class="actions">
+        <a class="btn ghost" href="/api/history.csv?step=day&days=0">All days, one row per day</a>
+        <a class="btn ghost" href="/api/history.csv?step=5min&days=92">Last 3 months, 5-minute rows</a>
+        <a class="btn ghost" href="/api/history.csv?step=5min&days=0">Everything, 5-minute rows</a>
+      </div>
+      <p class="hint">Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates. PV is split per inverter input so you can compare the two strings.</p>
+    </div>
+  </section>
+  <section id="settings" class="view">
+    <div class="panel">
+      <form id="form" onsubmit="save(event)">
+        <div class="k">Inverter connection</div>
+        <div class="fields">
+          <label>Port<select id="inverter_port"></select></label>
+          <label style="display:flex; gap:0.5rem; align-items:center; align-self:end">
+            <input type="checkbox" id="inverter_check_crc" style="width:auto"> PI30 only: check reply CRC (leave on)</label>
+        </div>
+        <div class="hint" id="porthint"></div>
+        <div class="k" style="margin-top:0.4rem">Car charging</div>
+        <label>Battery use<select id="battery_mode"></select></label>
+        <div class="hint" id="modehint"></div>
+        <div class="fields" id="fields"></div>
+        <p class="hint">To run the car from the battery at night, choose reserve or drain and set
+        battery assist above the car's minimum (5 A at 120 V is 600 W) plus the shed's idle load.</p>
+        <div class="row" style="align-items:center"><button class="btn" type="submit">Save</button><span id="msg"></span></div>
+      </form>
+    </div>
+    <div class="panel" style="margin-top:0.75rem">
+      <form id="sysform" onsubmit="saveSystem(event)">
+        <div id="sysfields"></div>
+        <div class="row" style="align-items:center"><button class="btn" type="submit">Save system settings</button><span id="sysmsg"></span></div>
+      </form>
+    </div>
+    <div class="panel" style="margin-top:0.75rem">
+      <div class="k">Bluetooth via the Pi Zero</div>
+      <p class="hint">Uses the VIN, SSH host and key path saved above. Pairing enrolls the Zero's key in the car:
+      press it standing at the car, then tap your key card on the center console when the screen asks. Do this once.</p>
+      <div class="actions">
+        <button class="btn ghost" type="button" onclick="ble('link', 'Check the SSH link to the Zero? This does not touch the car.')">Test connection to the Zero</button>
+        <button class="btn ghost" type="button" onclick="ble('reach', 'Ask the Zero to find the car over Bluetooth?')">Find the car</button>
+        <button class="btn ghost" type="button" onclick="ble('pair', 'Send the pairing request now? Have your key card ready at the center console.')">Pair with car</button>
+        <button class="btn ghost" type="button" onclick="ble('test', 'Send a harmless ping with the paired key?')">Test paired key</button>
+      </div>
+      <pre id="blemsg" style="margin-top:0.6rem; max-height:30vh; display:none"></pre>
+    </div>
+    <div class="panel" style="margin-top:0.75rem">
+      <form onsubmit="changePassword(event)">
+        <div class="k">Dashboard password</div>
+        <div class="fields">
+          <label>Current password<input type="password" id="pw-old" autocomplete="current-password"></label>
+          <label>New password (6+ characters)<input type="password" id="pw-new" autocomplete="new-password"></label>
+        </div>
+        <div class="row" style="align-items:center; margin-top:0.8rem">
+          <button class="btn" type="submit">Change password</button>
+          <button class="btn ghost" type="button" onclick="logout()">Log out</button><span id="pwmsg"></span>
+        </div>
+      </form>
+    </div>
+  </section>
+  <section id="logs" class="view">
+    <div class="panel"><div class="k">Charger decisions</div><pre id="logbox" style="margin-top:0.5rem">loading&hellip;</pre></div>
+    <div class="panel" style="margin-top:0.75rem">
+      <div class="k">System journal: inverter reader, charger, network watchdog</div>
+      <pre id="journalbox" style="margin-top:0.5rem; max-height:45vh">loading&hellip;</pre>
+    </div>
+  </section>
+  <section id="pi" class="view">
+    <div class="panel blue" style="margin-bottom:0.75rem">
+      <div class="row" style="justify-content:space-between; align-items:center">
+        <span class="k">This Pi</span><button class="btn ghost" type="button" onclick="loadPi()">Refresh</button>
+      </div>
+      <div class="kv" id="pigrid"></div>
+      <div class="reason" id="pinote"></div>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k">Wi-Fi</div>
+      <div class="hint" id="wifinow" style="margin-top:0.4rem"></div>
+      <div class="row" style="margin-top:0.7rem; align-items:center">
+        <button class="btn ghost" type="button" onclick="scanWifi()">Scan for networks</button><span id="wifimsg"></span>
+      </div>
+      <form onsubmit="joinWifi(event)" style="margin-top:0.8rem">
+        <div class="fields">
+          <label>Network<select id="wifi-ssid"><option value="">scan first, or type a name below</option></select></label>
+          <label>Or type the network name<input id="wifi-text" spellcheck="false" autocomplete="off"></label>
+          <label>Wi-Fi password<input type="password" id="wifi-pw" autocomplete="off"></label>
+        </div>
+        <div class="row" style="align-items:center"><button class="btn" type="submit">Join</button><span id="joinmsg"></span></div>
+      </form>
+      <p class="hint" id="hotspot"></p>
+    </div>
+    <div class="panel">
+      <div class="k">Power and services</div>
+      <div class="actions">
+        <button class="btn ghost" type="button" onclick="piAction('restart_charger', 'Restart the charger service?')">Restart charger</button>
+        <button class="btn ghost" type="button" onclick="piAction('restart_reader', 'Restart the inverter reader and this dashboard?')">Restart inverter reader</button>
+        <button class="btn ghost" type="button" onclick="piAction('reboot', 'Reboot the Pi? It stops the car first. The dashboard is back in about a minute.')">Reboot Pi</button>
+        <button class="btn ghost danger" type="button" onclick="piAction('poweroff', 'Shut the Pi down? To start it again, unplug its power and plug it back in.')">Shut down Pi</button>
+      </div>
+      <div class="reason" id="actmsg"></div>
+      <p class="hint">To move the Pi: shut it down here, wait until the green light stops blinking, then unplug it. It needs nothing but power and Wi-Fi where it goes next.</p>
+    </div>
+  </section>
+</main>
+<footer>Same Wi-Fi as the Pi. Add to Home Screen for a full-screen icon. Nothing here leaves your network.</footer>
+<script>
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const authed = r => { if (r.status === 401) { location.href = '/login'; throw new Error('login needed'); } return r; };
+const getJSON = async url => (authed(await fetch(url))).json();
+const postJSON = async (url, body) => {
+  const r = authed(await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}));
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+};
+let paused = false;
+let rated = 0;
+getJSON('/api/history?days=1').then(h => { rated = Math.round(h.array.total || 0); }).catch(() => {});
+function show(name) {
+  for (const id of ['live','stats','settings','logs','pi']) {
+    $(id).classList.toggle('on', id === name);
+    $('b-' + id).classList.toggle('on', id === name);
+  }
+  if (name === 'stats') loadStats();
+  if (name === 'settings') loadSettings();
+  if (name === 'logs') loadLogs();
+  if (name === 'pi') loadPi();
+}
+// The flow picture: each wire's dashes move at a speed set by its watts, and
+// stop when nothing flows. Battery dashes run toward the battery when it
+// charges and away from it when it discharges.
+function drawFlow(s, st) {
+  const w = v => Math.round(v || 0) + ' W';
+  const pv = s.pv_watts || 0;
+  const load = s.load_watts || 0;
+  const car = st.charging ? (st.car_watts || 0) : 0;
+  const shed = Math.max(0, load - car);
+  const grid = s.grid_import_watts || 0;
+  const battIn = (s.charge_watts != null) ? s.charge_watts : (s.battery_charge_amps || 0) * (s.battery_volts || 0);
+  const battOut = (s.battery_discharge_amps || 0) * (s.battery_volts || 0);
+  const batt = battIn > 0 ? battIn : -battOut;
+  const wire = (id, watts, back) => {
+    const el = $(id);
+    const a = Math.abs(watts);
+    el.classList.toggle('live', a >= 15);
+    el.classList.toggle('back', !!back);
+    // 100 W crawls, 1 kW walks, 5 kW runs.
+    el.style.animationDuration = (a < 15 ? 2 : Math.max(0.35, Math.min(4, 1400 / a))).toFixed(2) + 's';
+  };
+  wire('fl-sun', pv, false);
+  wire('fl-bat', batt, batt < 0);
+  wire('fl-grd', grid, false);
+  wire('fl-shd', shed, false);
+  wire('fl-car', car, false);
+  $('fn-sun').textContent = w(pv);
+  $('fn-bat').textContent = (batt > 15 ? '+' : (batt < -15 ? '\\u2212' : '')) + w(Math.abs(batt));
+  $('fn-soc').textContent = s.battery_soc != null ? Math.round(s.battery_soc) + ' %' : '';
+  $('fn-grd').textContent = grid >= 15 ? w(grid) : 'off';
+  $('fn-grd').className = grid >= 15 || s.grid_active ? 'w bad' : 'w off';
+  $('fn-shd').textContent = w(shed);
+  const soc = st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' : '';
+  $('fn-car').textContent = st.charging ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : 'idle' + soc);
+  $('fn-car').className = st.charging ? 'w' : 'w off';
+  $('fn-port').setAttribute('opacity', st.charging ? '1' : '0.25');
+  $('fn-inv').textContent = s.inverter_mode === 'B' ? 'battery' : (s.inverter_mode === 'L' ? 'GRID' : (s.inverter_mode_name || '\\u2014'));
+  $('fn-inv').className = 'w ' + (s.inverter_mode === 'B' ? 'ok' : (s.inverter_mode ? 'bad' : 'off'));
+}
+async function tick() {
+  try {
+    const [s, st] = await Promise.all([getJSON('/api/state'), getJSON('/api/status')]);
+    const gi = s.grid_import_watts || 0;
+    $('pv').innerHTML = (s.pv_watts || 0).toFixed(0) + '<em> W</em>';
+    $('batt').innerHTML = (s.battery_volts || 0).toFixed(1) + '<em> V</em>';
+    $('soc').textContent = s.battery_soc != null ? 'SOC ' + s.battery_soc.toFixed(0) + ' % (inverter estimate)' : 'SOC \\u2014';
+    const net = (s.battery_charge_amps || 0) - (s.battery_discharge_amps || 0);
+    $('bflow').textContent = net ? (net > 0 ? 'charging ' : 'discharging ') + Math.abs(net).toFixed(0) + ' A' : '';
+    $('pv1').textContent = 'PV1 ' + (s.pv1_watts || 0).toFixed(0) + ' W \u00b7 ' + (s.pv1_voltage || 0).toFixed(0) + ' V ' + (s.pv1_current || 0).toFixed(1) + ' A';
+    $('pv2').textContent = s.pv2_watts != null ? 'PV2 ' + s.pv2_watts.toFixed(0) + ' W \u00b7 ' + (s.pv2_voltage || 0).toFixed(0) + ' V ' + (s.pv2_current || 0).toFixed(1) + ' A'
+      : (s.pv2_status === 'off' ? 'PV2 not used' : 'PV2 not reported' + (s.pv2_status ? ' (' + s.pv2_status.split(' (')[0] + ')' : ''));
+    $('pv2').title = s.pv2_status || '';
+    $('pvpct').textContent = rated ? Math.round(100 * (s.pv_watts || 0) / rated) + ' % of ' + rated + ' W rated' : '';
+    $('load').textContent = (s.load_watts || 0).toFixed(0) + ' W';
+    $('grid').textContent = s.grid_active ? 'IN USE ' + gi.toFixed(0) + ' W' : 'not used';
+    $('grid').className = 'value ' + (s.grid_active || gi > 50 ? 'bad' : 'ok');
+    $('mode').textContent = s.inverter_mode_name || '\\u2014';
+    $('mode').className = 'value ' + (s.inverter_mode === 'B' ? 'ok' : 'bad');
+    drawFlow(s, st);
+    const zeroDown = (st.car || '').startsWith('zero offline');
+    $('car').textContent = zeroDown ? 'Zero offline' : (st.charging ? st.amps + ' A' : 'off');
+    $('car').className = 'value ' + (zeroDown ? 'bad' : (st.charging ? 'ok' : ''));
+    paused = !!st.paused;
+    $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
+    $('ctl').textContent = paused ? 'paused' : (st.battery_mode || '') + ' \\u00b7 ' + (st.backend || '') + (st.last_error ? ' \\u00b7 command error' : '');
+    $('ctl').className = st.last_error ? 'bad' : '';
+    $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
+    $('stamp').textContent = (s.time || '').slice(11, 19) || 'no inverter data';
+  } catch (e) { $('stamp').textContent = 'offline'; }
+}
+async function togglePause() {
+  if (!paused && !confirm('Pause solar charging? The Pi sends one stop, then leaves the car alone.')) return;
+  await postJSON('/api/pause', {paused: !paused});
+  setTimeout(tick, 500);
+}
+let statDays = 30;
+window.addEventListener('resize', () => { if ($('stats').classList.contains('on')) loadStats(); });
+try { statDays = parseInt(localStorage.getItem('statDays') || '30'); } catch (e) {}
+for (const b of document.querySelectorAll('#ranges button')) b.onclick = () => { statDays = parseInt(b.dataset.days); try { localStorage.setItem('statDays', statDays); } catch (e) {} loadStats(); };
+const kwh = v => (v || 0).toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2);
+function barChart(rows, key, label) {
+  // Stacked PV1/PV2 bar plus a thinner car bar per row. Plain SVG, no library.
+  if (!rows.length) return '<p class="hint">Nothing recorded yet.</p>';
+  const W = Math.max(320, $('chart').clientWidth || 980), H = W < 600 ? 190 : 230, L = 38, B = 28, T = 10, n = rows.length, bw = (W - L - 8) / n;
+  const top = Math.max(1, ...rows.map(r => Math.max(r.pv_kwh || 0, r.car_kwh || 0))) * 1.1;
+  const y = v => T + (H - T - B) * (1 - v / top);
+  let out = '<svg viewBox="0 0 ' + W + ' ' + H + '">';
+  for (let i = 0; i <= 4; i++) {
+    const v = top * i / 4, yy = y(v);
+    out += '<line x1="' + L + '" x2="' + W + '" y1="' + yy + '" y2="' + yy + '" stroke="rgba(255,255,255,0.08)"/>' +
+      '<text x="' + (L - 4) + '" y="' + (yy + 4) + '" text-anchor="end">' + v.toFixed(v < 10 ? 1 : 0) + '</text>';
+  }
+  const step = Math.ceil(n / (W > 600 ? 14 : 5));
+  rows.forEach((r, i) => {
+    const x = L + i * bw, w = Math.max(1, bw * 0.62), pv1 = r.pv1_kwh || 0, pv2 = r.pv2_kwh || 0, car = r.car_kwh || 0;
+    const t = r[key] + ': PV ' + kwh(r.pv_kwh) + ' kWh (PV1 ' + kwh(pv1) + ', PV2 ' + kwh(pv2) + '), car ' + kwh(car) + ' kWh';
+    out += '<g><title>' + esc(t) + '</title>' +
+      '<rect x="' + x + '" y="' + y(pv1) + '" width="' + w + '" height="' + (y(0) - y(pv1)) + '" fill="#d4a017"/>' +
+      '<rect x="' + x + '" y="' + y(pv1 + pv2) + '" width="' + w + '" height="' + (y(pv1) - y(pv1 + pv2)) + '" fill="#f0d78c"/>' +
+      '<rect x="' + (x + w * 0.55) + '" y="' + y(car) + '" width="' + (w * 0.45) + '" height="' + (y(0) - y(car)) + '" fill="#3ecf7a" opacity="0.9"/></g>';
+    if (i % step === 0) out += '<text x="' + (x + w / 2) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(label(r[key])) + '</text>';
+  });
+  return out + '</svg>';
+}
+function dayChart(points) {
+  if (!points.length) return '<p class="hint">No readings yet today.</p>';
+  const W = Math.max(320, $('today').clientWidth || 980), H = W < 600 ? 170 : 200, L = 38, B = 22, T = 10;
+  const d0 = new Date(points[0].t * 1000); d0.setHours(0, 0, 0, 0);
+  const x = t => L + (W - L - 8) * ((t * 1000 - d0.getTime()) / 864e5);
+  const top = Math.max(100, ...points.map(p => Math.max(p.pv_w, p.load_w, p.car_w))) * 1.1;
+  const y = v => T + (H - T - B) * (1 - v / top);
+  let out = '<svg viewBox="0 0 ' + W + ' ' + H + '">';
+  for (let i = 0; i <= 4; i++) { const v = top * i / 4; out += '<line x1="' + L + '" x2="' + W + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,0.08)"/><text x="' + (L - 4) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + Math.round(v) + '</text>'; }
+  for (let h = 0; h <= 24; h += (W < 600 ? 6 : 3)) { const xx = L + (W - L - 8) * h / 24; out += '<text x="' + xx + '" y="' + (H - 6) + '" text-anchor="middle">' + h + ':00</text>'; }
+  const line = (k, color, width) => '<polyline fill="none" stroke="' + color + '" stroke-width="' + width + '" points="' + points.map(p => x(p.t).toFixed(1) + ',' + y(p[k] || 0).toFixed(1)).join(' ') + '"/>';
+  const area = '<polygon fill="rgba(212,160,23,0.25)" points="' + x(points[0].t).toFixed(1) + ',' + y(0) + ' ' + points.map(p => x(p.t).toFixed(1) + ',' + y(p.pv_w).toFixed(1)).join(' ') + ' ' + x(points[points.length - 1].t).toFixed(1) + ',' + y(0) + '"/>';
+  return out + area + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + '</svg>';
+}
+async function loadStats() {
+  for (const b of document.querySelectorAll('#ranges button')) b.classList.toggle('on', parseInt(b.dataset.days) === statDays);
+  const h = await getJSON('/api/history?days=' + statDays);
+  const t = h.totals, label = statDays ? 'last ' + statDays + ' days' : 'all time';
+  $('tot-title').textContent = 'Totals, ' + label + (t.days ? ' (' + t.days + ' days with data)' : '');
+  const cell = (k, v) => '<div><div class="k">' + k + '</div><div class="v">' + v + '</div></div>';
+  $('totals').innerHTML = t.days ? [
+    cell('PV', kwh(t.pv_kwh) + ' kWh'), cell('PV1 / PV2', kwh(t.pv1_kwh) + ' / ' + kwh(t.pv2_kwh) + ' kWh'),
+    cell('To car', kwh(t.car_kwh) + ' kWh' + (t.car_hours ? ' in ' + t.car_hours.toFixed(1) + ' h' : '')),
+    cell('Car from battery', kwh(t.car_from_batt_kwh) + ' kWh'), cell('Grid', kwh(t.grid_kwh) + ' kWh' + (t.grid_hours ? ', ' + t.grid_hours.toFixed(1) + ' h' : '')),
+    cell('Sun hours', (t.sun_hours || 0).toFixed(1) + ' h above ' + h.sun_min_watts + ' W'),
+    cell('Peak PV', Math.round(t.pv_w_max) + ' W of ' + Math.round(h.array.total) + ' rated'),
+    cell('Best day', t.best_day ? t.best_day + ', ' + kwh(t.best_day_kwh) + ' kWh' : '—'),
+    cell('Per day', kwh(t.pv_kwh / t.days) + ' kWh PV, ' + kwh(t.car_kwh / t.days) + ' kWh car'),
+  ].join('') : '<div class="hint">Nothing recorded yet. The reader adds a row every 5 minutes while it has inverter data.</div>';
+  const monthly = h.months.length > 0 && h.days.length > 92;
+  const rows = monthly ? h.months : h.days;
+  $('chart').innerHTML = barChart(rows, monthly ? 'month' : 'day', v => monthly ? v.slice(2) : v.slice(5));
+  $('chart-note').textContent = monthly ? 'One bar per month. Hover a bar for its numbers.' : (rows.length ? 'Hover or tap a bar for its numbers.' : '');
+  $('today').innerHTML = dayChart(h.today);
+  $('today-note').textContent = h.today.length ? 'Gold: PV. Blue: shed load including the car. Green: car.' : '';
+  $('tbl-title').textContent = monthly ? 'Months' : 'Days';
+  const n = v => v == null ? '—' : v;
+  $('days').querySelector('tbody').innerHTML = rows.slice().reverse().map(r =>
+    '<tr><td class="nw">' + esc(r.day || r.month) + '</td><td class="r wide">' + kwh(r.pv1_kwh) + '</td><td class="r wide">' + kwh(r.pv2_kwh) + '</td><td class="r"><b>' + kwh(r.pv_kwh) +
+    '</b></td><td class="r wide">' + Math.round(r.pv_w_max || 0) + '</td><td class="r">' + (r.sun_hours || 0).toFixed(1) + '</td><td class="r">' + kwh(r.car_kwh) +
+    '</td><td class="r wide">' + kwh(r.car_from_batt_kwh) + '</td><td class="r">' + kwh(r.grid_kwh) + '</td><td class="r">' + n(r.soc_min) + '</td><td class="r wide">' + n(r.batt_v_min) + '</td></tr>'
+  ).join('') || '<tr><td colspan="11">No days yet.</td></tr>';
+}
+let schema = null;
+async function loadSettings() {
+  schema = await getJSON('/api/settings');
+  const sel = $('battery_mode');
+  sel.innerHTML = Object.keys(schema.modes).map(m => '<option value="' + m + '">' + m.replace('_', ' ') + '</option>').join('');
+  sel.value = schema.settings.battery_mode;
+  sel.onchange = () => { $('modehint').textContent = schema.modes[sel.value]; };
+  sel.onchange();
+  const ports = ['auto', ...schema.ports];
+  if (!ports.includes(schema.settings.inverter_port)) ports.push(schema.settings.inverter_port);
+  $('inverter_port').innerHTML = ports.map(p => '<option value="' + p + '">' +
+    (p === 'auto' ? 'auto (first USB serial or HID device found)' : p) + '</option>').join('');
+  $('inverter_port').value = schema.settings.inverter_port;
+  $('inverter_check_crc').checked = schema.settings.inverter_check_crc;
+  $('porthint').textContent = schema.ports.length ? 'Detected: ' + schema.ports.join(', ') : 'No inverter cable detected right now.';
+  $('fields').innerHTML = Object.entries(schema.fields).map(([k, f]) =>
+    '<label>' + f.label + '<input type="number" step="any" id="f-' + k + '" min="' + f.min + '" max="' + f.max +
+    '" value="' + schema.settings[k] + '"></label>').join('');
+  let html = '', group = '';
+  for (const f of schema.system) {
+    if (f.group !== group) {
+      html += (group ? '</div>' : '') + '<h3>' + esc(f.group) + '</h3>';
+      if (f.group === 'Safety limits') html += '<p class="hint">These protect the battery and the no-grid rule. Change them only with a reason.</p>';
+      html += '<div class="fields">';
+      group = f.group;
+    }
+    const id = 'c-' + f.key.replace(/\\./g, '_');
+    if (f.kind === 'choice') {
+      html += '<label>' + esc(f.label) + '<select id="' + id + '">' + Object.entries(f.choices).map(([k, v]) =>
+        '<option value="' + esc(k) + '"' + (k === f.value ? ' selected' : '') + '>' + esc(v) + '</option>').join('') + '</select></label>';
+    } else if (f.kind === 'bool') {
+      html += '<label style="display:flex; gap:0.5rem; align-items:center; align-self:end"><input type="checkbox" style="width:auto" id="' +
+        id + '"' + (f.value ? ' checked' : '') + '> ' + esc(f.label) + '</label>';
+    } else if (f.kind === 'secret') {
+      html += '<label>' + esc(f.label) + '<input type="password" autocomplete="off" id="' + id + '" placeholder="' +
+        (f.value ? 'saved; leave blank to keep' : 'not set') + '"></label>';
+    } else {
+      const num = f.kind !== 'text';
+      html += '<label>' + esc(f.label) + '<input id="' + id + '" type="' + (num ? 'number' : 'text') + '"' +
+        (num ? ' step="any" min="' + f.min + '" max="' + f.max + '"' : ' spellcheck="false"') + ' value="' + esc(f.value) + '"></label>';
+    }
+  }
+  $('sysfields').innerHTML = html + (group ? '</div>' : '');
+}
+async function saveSystem(ev) {
+  ev.preventDefault();
+  const body = {};
+  for (const f of schema.system) {
+    const el = $('c-' + f.key.replace(/\\./g, '_'));
+    if (f.kind === 'bool') body[f.key] = el.checked;
+    else if (f.kind === 'secret') { if (el.value) body[f.key] = el.value; }
+    else body[f.key] = el.value;
+  }
+  try {
+    await postJSON('/api/config', body);
+    $('sysmsg').textContent = 'Saved. The charger picks it up within 10 seconds.'; $('sysmsg').className = 'ok';
+    loadSettings();
+  } catch (e) { $('sysmsg').textContent = e.message; $('sysmsg').className = 'bad'; }
+}
+async function changePassword(ev) {
+  ev.preventDefault();
+  try {
+    await postJSON('/api/password', {current: $('pw-old').value, new: $('pw-new').value});
+    $('pwmsg').textContent = 'Password changed. Other devices must log in again.'; $('pwmsg').className = 'ok';
+    $('pw-old').value = $('pw-new').value = '';
+  } catch (e) { $('pwmsg').textContent = e.message; $('pwmsg').className = 'bad'; }
+}
+async function logout() {
+  await fetch('/logout', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+  location.href = '/login';
+}
+async function save(ev) {
+  ev.preventDefault();
+  const body = {battery_mode: $('battery_mode').value, inverter_port: $('inverter_port').value,
+                inverter_check_crc: $('inverter_check_crc').checked};
+  for (const k of Object.keys(schema.fields)) body[k] = Number($('f-' + k).value);
+  try {
+    await postJSON('/api/settings', body);
+    $('msg').textContent = 'Saved. The charger uses it on its next loop.'; $('msg').className = 'ok';
+    loadSettings();
+  } catch (e) { $('msg').textContent = e.message; $('msg').className = 'bad'; }
+}
+async function loadLogs() {
+  const fill = (box, lines, empty) => { box.textContent = (lines || []).join('\\n') || empty; box.scrollTop = box.scrollHeight; };
+  const data = await getJSON('/api/log');
+  fill($('logbox'), data.lines, 'No charger log yet.');
+  const j = await getJSON('/api/journal');
+  fill($('journalbox'), j.lines, 'No journal here (not running under systemd).');
+}
+async function loadPi() {
+  const p = await getJSON('/api/pi');
+  const w = p.wifi || {};
+  const wifi = w.hotspot ? 'FALLBACK HOTSPOT shed-pi' : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
+  const cpu = p.cpu_temp != null ? p.cpu_temp.toFixed(0) + ' \\u00b0C' : 'n/a';
+  const rows = [
+    ['Hostname', p.hostname + '.local'], ['Addresses', (p.addresses || []).join(', ') || 'none'], ['Wi-Fi', wifi],
+    ['Uptime', p.uptime || 'n/a'], ['CPU', cpu + (p.throttle ? ' \\u00b7 ' + p.throttle : '')],
+    ['Memory free', p.memory_free_mb != null ? p.memory_free_mb + ' MB' : 'n/a'], ['SD card free', p.disk_free_gb + ' GB'],
+    ['Clock', p.time_synced == null ? 'n/a' : (p.time_synced ? 'synced' : 'NOT synced')],
+    ['Charger service', p.services.charger], ['Inverter reader service', p.services.reader],
+    ['Car Pi Zero', 'checking\\u2026'],
+  ];
+  const bad = v => /NOT|failed|inactive|HOTSPOT|NOW:|cannot|offline|MISSING/.test(v);
+  const cell = ([k, v], i) => '<div id="pirow' + i + '"><div class="k">' + k + '</div><div class="v' + (bad(v) ? ' bad' : '') + '">' + esc(v) + '</div></div>';
+  $('pigrid').innerHTML = rows.map(cell).join('');
+  getJSON('/api/zero').then(z => {
+    const text = z.ok ? 'reachable: ' + z.result.split('\\n').slice(1).map(l => l.split(': ')[1]).join(', ') : z.result;
+    $('pirow' + (rows.length - 1)).outerHTML = cell(['Car Pi Zero', text], rows.length - 1);
+  }).catch(() => {});
+  $('pinote').textContent = p.sudo_ok ? '' : 'The dashboard cannot restart services or change Wi-Fi on this machine (no sudo allowlist). Run install.sh again.';
+  $('wifinow').textContent = w.hotspot ? 'The Pi is running its fallback hotspot because it could not reach a known network. Join a network below; the hotspot goes away when that works.'
+    : (w.ssid ? 'Connected to ' + w.ssid + '. Joining another network switches the Pi over and remembers both.' : 'Not connected to Wi-Fi.');
+  $('hotspot').textContent = p.hotspot ? 'If the Pi cannot reach any known Wi-Fi for 8 minutes it starts its own hotspot. Wi-Fi name ' + p.hotspot.ssid +
+    ', password ' + p.hotspot.password + '. Join it from a phone and open ' + p.hotspot.url : '';
+}
+async function scanWifi() {
+  $('wifimsg').textContent = 'scanning\\u2026'; $('wifimsg').className = '';
+  try {
+    const data = await getJSON('/api/wifi');
+    const sel = $('wifi-ssid');
+    sel.innerHTML = '<option value="">choose a network</option>' + data.networks.map(n =>
+      '<option value="' + esc(n.ssid) + '">' + esc(n.ssid) + ' (' + n.signal + ' %' + (n.secure ? '' : ', open') + (data.known.includes(n.ssid) ? ', known' : '') + ')</option>').join('');
+    $('wifimsg').textContent = data.networks.length ? data.networks.length + ' networks found' : 'nothing found';
+  } catch (e) { $('wifimsg').textContent = e.message; $('wifimsg').className = 'bad'; }
+}
+async function joinWifi(ev) {
+  ev.preventDefault();
+  const ssid = $('wifi-text').value.trim() || $('wifi-ssid').value;
+  if (!ssid) { $('joinmsg').textContent = 'pick or type a network'; $('joinmsg').className = 'bad'; return; }
+  if (!confirm('Join "' + ssid + '"? If it works, this page may stop responding at the old address.')) return;
+  $('joinmsg').textContent = 'joining, up to a minute\\u2026'; $('joinmsg').className = '';
+  try {
+    const r = await postJSON('/api/wifi', {ssid, password: $('wifi-pw').value});
+    $('joinmsg').textContent = r.result; $('joinmsg').className = 'ok'; $('wifi-pw').value = '';
+    loadPi();
+  } catch (e) { $('joinmsg').textContent = e.message; $('joinmsg').className = 'bad'; }
+}
+async function ble(what, question) {
+  if (!confirm(question)) return;
+  const box = $('blemsg'); box.style.display = 'block'; box.className = ''; box.textContent = 'working, up to 90 seconds\\u2026';
+  try { const r = await postJSON('/api/ble', {what}); box.textContent = r.result; box.className = 'ok'; }
+  catch (e) { box.textContent = e.message; box.className = 'bad'; }
+}
+async function piAction(action, question) {
+  if (!confirm(question)) return;
+  $('actmsg').textContent = 'working\\u2026'; $('actmsg').className = 'reason';
+  try {
+    const r = await postJSON('/api/pi/action', {action});
+    $('actmsg').textContent = r.result; $('actmsg').className = 'reason ok';
+    if (action === 'restart_reader') setTimeout(loadPi, 6000);
+  } catch (e) { $('actmsg').textContent = e.message; $('actmsg').className = 'reason bad'; }
+}
+tick(); setInterval(tick, 5000);
+</script>
+"""
+
+
+LOGIN_HTML = """<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shed Solar</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: #e8eef8;
+    background: radial-gradient(700px 400px at 0% 0%, rgba(30, 77, 140, 0.5), transparent 60%), #0c2340; }
+  input:focus-visible, button:focus-visible { outline: 2px solid #f0d78c; outline-offset: 2px; }
+  button { cursor: pointer; }
+  form { width: min(100%, 340px); background: rgba(14, 32, 58, 0.78); border-top: 3px solid #d4a017;
+    border-radius: 16px; padding: 1.4rem; display: grid; gap: 0.9rem; }
+  h1 { margin: 0; font-size: 1.3rem; font-weight: 600; } h1 span { color: #f0d78c; }
+  input { font: inherit; color: inherit; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 10px; padding: 0.65rem; }
+  button { border: 0; border-radius: 999px; padding: 0.7rem; font: inherit; font-weight: 600; background: #d4a017; color: #1a1404; }
+  #msg { color: #ff8d8d; font-size: 0.85rem; min-height: 1em; }
+</style>
+<form onsubmit="login(event)">
+  <h1>Shed <span>solar</span></h1>
+  <input type="password" id="pw" placeholder="Password" autocomplete="current-password" autofocus>
+  <button type="submit">Log in</button>
+  <div id="msg"></div>
+</form>
+<script>
+async function login(ev) {
+  ev.preventDefault();
+  const r = await fetch('/login', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({password: document.getElementById('pw').value})});
+  if (r.ok) location.href = '/';
+  else document.getElementById('msg').textContent = 'Wrong password.';
+}
+</script>
+"""
+
+COOKIE = "solar_session"
+LOGIN_LOCK = threading.Lock()  # one guess at a time, one second per wrong guess
+
+
+def _read_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b"{}"
+
+
+def settings_payload() -> dict[str, Any]:
+    config = load_config()
+    return {
+        "settings": load_settings(config),
+        "ports": list_ports(),
+        "modes": BATTERY_MODES,
+        "fields": {k: {"label": v[3], "min": v[1], "max": v[2]} for k, v in NUMERIC_SETTINGS.items()},
+        "system": config_payload(config),
+    }
+
+
+def _query_int(path: str, key: str, default: int, low: int, high: int) -> int:
+    for part in path.partition("?")[2].split("&"):
+        k, _, v = part.partition("=")
+        if k == key:
+            try:
+                return max(low, min(high, int(v)))
+            except ValueError:
+                return default
+    return default
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _authed(self) -> bool:
+        morsel = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+        return bool(morsel) and check_session(morsel.value)
+
+    def _cookie(self, value: str, max_age: int) -> dict[str, str]:
+        return {"Set-Cookie": f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict"}
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/login":
+            self._send(LOGIN_HTML.encode(), "text/html; charset=utf-8")
+        elif not self._authed():
+            if path.startswith("/api/"):
+                self._json({"error": "login needed"}, 401)
+            else:
+                self._send(b"", "text/plain", 302, {"Location": "/login"})
+        elif path == "/api/state":
+            self._send(_read_bytes(INVERTER_STATE_PATH))
+        elif path == "/api/status":
+            status = load_json(STATUS_PATH, {}) or {}
+            if "car_watts" not in status:  # charger from before this field: derive it
+                tesla = load_config().get("tesla", {})
+                amps = status.get("amps") or 0
+                status["car_watts"] = round(amps * float(tesla.get("charge_voltage", 120)) * float(tesla.get("phases", 1))) if status.get("charging") else 0
+            self._json(status)
+        elif path == "/api/log":
+            self._json({"lines": tail_lines(LOG_PATH, 120)})
+        elif path == "/api/history":
+            config = load_config()
+            sun = float(load_settings(config)["sun_min_watts"])
+            count = _query_int(self.path, "days", 30, 0, 36500)
+            day_rows = history.days(count, sun)
+            self._json({
+                "days": day_rows, "months": history.months(history.days(0, sun)) if count == 0 or count > 92 else [],
+                "totals": history.totals(day_rows), "today": history.today_curve(),
+                "array": array_watts(config), "sun_min_watts": sun,
+            })
+        elif path == "/api/history.csv":
+            step = "5min" if "step=5min" in self.path else "day"
+            count = _query_int(self.path, "days", 0, 0, 36500)
+            sun = float(load_settings(load_config())["sun_min_watts"])
+            name = f"shed-solar-{step}-{datetime.now().date()}.csv"
+            self._send(history.to_csv(step, count, sun).encode(), "text/csv; charset=utf-8",
+                       headers={"Content-Disposition": f'attachment; filename="{name}"'})
+        elif path == "/api/settings":
+            self._json(settings_payload())
+        elif path == "/api/pi":
+            self._json(pi.status())
+        elif path == "/api/wifi":
+            self._json({"networks": pi.wifi_list(), "known": pi.known_networks()})
+        elif path == "/api/journal":
+            self._json({"lines": pi.journal()})
+        elif path == "/api/zero":
+            try:
+                self._json({"ok": True, "result": pi.zero_link(load_config())})
+            except ValueError as exc:
+                self._json({"ok": False, "result": str(exc)})
+        elif path in {"/", "/index.html"}:
+            self._send(HTML.encode(), "text/html; charset=utf-8")
+        else:
+            self._json({"error": "not found"}, 404)
+
+    def do_POST(self) -> None:  # noqa: N802
+        # Requiring JSON forces a CORS preflight, so another web page in your
+        # browser cannot quietly change settings here.
+        if not self.headers.get("Content-Type", "").startswith("application/json"):
+            self._json({"error": "JSON only"}, 415)
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= length <= 10_000:
+                self._json({"error": "too large"}, 413)
+                return
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("expected a JSON object")
+            path = self.path.split("?", 1)[0]
+            if path == "/login":
+                with LOGIN_LOCK:
+                    ok = check_password(str(body.get("password", "")))
+                    if not ok:
+                        time.sleep(1)
+                if ok:
+                    self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
+                else:
+                    self._json({"error": "wrong password"}, 403)
+            elif path == "/logout":
+                self._json({"ok": True}, headers=self._cookie("", 0))
+            elif not self._authed():
+                self._json({"error": "login needed"}, 401)
+            elif path == "/api/config":
+                write_json_atomic(CONFIG_PATH, apply_config_update(load_config(), body))
+                self._json({"system": config_payload(load_config())})
+            elif path == "/api/password":
+                with LOGIN_LOCK:
+                    ok = check_password(str(body.get("current", "")))
+                    if not ok:
+                        time.sleep(1)
+                if not ok:
+                    self._json({"error": "current password is wrong"}, 403)
+                else:
+                    set_password(str(body.get("new", "")))
+                    self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
+            elif path == "/api/settings":
+                clean = validate_settings(body, load_config())
+                write_json_atomic(SETTINGS_PATH, clean)
+                self._json(clean)
+            elif path == "/api/pause":
+                if body.get("paused"):
+                    PAUSE_PATH.write_text("Paused from the dashboard.\n", encoding="utf-8")
+                else:
+                    PAUSE_PATH.unlink(missing_ok=True)
+                self._json({"paused": PAUSE_PATH.exists()})
+            elif path == "/api/pi/action":
+                self._json({"result": pi.run_action(str(body.get("action", "")))})
+            elif path == "/api/wifi":
+                self._json({"result": pi.wifi_join(body.get("ssid"), body.get("password"))})
+            elif path == "/api/wifi/forget":
+                self._json({"result": pi.wifi_forget(body.get("ssid"))})
+            elif path == "/api/ble":
+                self._json({"result": pi.ble_action(load_config(), str(body.get("what", "")))})
+            else:
+                self._json({"error": "not found"}, 404)
+        except (ValueError, TypeError) as exc:
+            self._json({"error": str(exc)}, 400)
+        except subprocess.SubprocessError as exc:
+            self._json({"error": f"command took too long: {exc}"}, 504)
+
+    def _json(self, data: Any, code: int = 200, headers: dict[str, str] | None = None) -> None:
+        self._send(json.dumps(data).encode(), code=code, headers=headers)
+
+    def _send(
+        self, body: bytes, content_type: str = "application/json", code: int = 200, headers: dict[str, str] | None = None
+    ) -> None:
+        self.send_response(code)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")  # no other site may frame the dashboard
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        return
+
+
+def serve() -> None:
+    server = ThreadingHTTPServer((HTTP_BIND, HTTP_PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"dashboard http://{socket.gethostname()}.local:{HTTP_PORT}", flush=True)
+
+
+def password_cli() -> bool:
+    """--new-password prints a fresh random one; --set-password asks for one."""
+    if "--new-password" in sys.argv:
+        password = new_password()
+        set_password(password)
+        print(password)
+        return True
+    if "--set-password" in sys.argv:
+        set_password(getpass.getpass("New dashboard password: "))
+        print("Password set.")
+        return True
+    return False
+
+
+def main() -> None:
+    if password_cli():
+        return
+    if not AUTH_PATH.exists():
+        password = new_password()
+        set_password(password)
+        print(f"No dashboard password yet. Created one: {password}", flush=True)
+    serve()
+    mqtt = Mqtt() if MQTT_ENABLED else None
+    inv: Inverter | SrneInverter | None = None
+    recorder = history.Recorder()
+    atexit.register(recorder.close)  # keep the partial 5-minute slot on SIGTERM
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    last_print = 0.0
+    waiting_said = False
+    wanted: tuple[Any, ...] = ()
+    pv2_retry_at = 0.0
+    pv2_note = ""
+    errors = 0
+    while True:
+        started = time.monotonic()
+        sd_notify()  # systemd restarts us if this stops arriving
+        config = load_config()
+        settings = load_settings(config)
+        poll = float(settings["inverter_poll_seconds"])
+        inverter_cfg = config.get("inverter", {})
+        protocol = str(inverter_cfg.get("protocol") or "srne")
+        try:
+            choice = (settings["inverter_port"], settings["inverter_check_crc"], protocol,
+                      int(inverter_cfg.get("modbus_address") or 1), int(inverter_cfg.get("modbus_baud") or 9600))
+            if inv is not None and choice != wanted:
+                print(f"inverter connection changed to {choice[0]} ({protocol}); reopening", flush=True)
+                inv.close()
+                inv = None
+            if inv is None:
+                wanted = choice
+                port = find_port(protocol) if choice[0] == "auto" else choice[0]
+                if not port or not Path(port).exists():
+                    if not waiting_said:
+                        print("No /dev/ttyUSB* or /dev/hidraw* yet. Waiting for the Sungold USB cable.", flush=True)
+                        waiting_said = True
+                    time.sleep(5)
+                    continue
+                if protocol == "srne":
+                    inv = SrneInverter(port, choice[3], choice[4])
+                else:
+                    inv = Inverter(port, choice[1])
+                inv.open()
+                print(f"opened {port} ({protocol}{'' if protocol != 'srne' else f', address {choice[3]}, {choice[4]} baud'})", flush=True)
+            if isinstance(inv, SrneInverter):
+                state = inv.poll()
+                mode = state["inverter_mode"]
+                if inv.l2_note and not pv2_note:
+                    print(inv.l2_note, flush=True)
+                    pv2_note = inv.l2_note  # say it once
+            else:
+                try:
+                    mode = inv.query("QMOD")[:1] or None
+                except RuntimeError as exc:
+                    mode = None  # unsupported; the QPIGS AC-charging bit still guards the grid
+                    print(f"QMOD failed: {exc}", flush=True)
+                state = parse_qpigs(inv.query("QPIGS"), mode)
+                pv2_cmd = str(inverter_cfg.get("pv2_query") or "").strip()
+                if not pv2_cmd:
+                    state["pv2_status"] = "off"
+                elif time.monotonic() < pv2_retry_at:
+                    state["pv2_status"] = pv2_note
+                else:
+                    try:
+                        state.update(parse_qpigs2(inv.query(pv2_cmd)))
+                        state["pv_watts"] += state["pv2_watts"]
+                        state["pv2_status"] = "ok"
+                        if pv2_note:
+                            print(f"{pv2_cmd} answers again", flush=True)
+                            pv2_note = ""
+                    except (RuntimeError, ValueError) as exc:
+                        # Single-MPPT firmware answers NAK. Ask again in 10 minutes, not every poll.
+                        pv2_note = f"{pv2_cmd} not answered ({exc})"[:120]
+                        pv2_retry_at = time.monotonic() + 600
+                        state["pv2_status"] = pv2_note
+                        print(f"{pv2_note}; PV2 counted as 0 until it answers", flush=True)
+            state["port"] = inv.port
+            state["port_setting"] = choice[0]
+            state["protocol"] = protocol
+            write_files(state)
+            recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)
+            if mqtt:
+                mqtt.publish(state)
+            if errors:
+                print(f"inverter answers again after {errors} failed polls", flush=True)
+                errors = 0
+            if time.monotonic() - last_print >= 60:  # once a minute is plenty for the journal
+                last_print = time.monotonic()
+                pv2 = f"+{state['pv2_watts']:.0f}" if state.get("pv2_watts") is not None else ""
+                print(
+                    f"mode={mode} pv={state['pv1_watts']:.0f}{pv2}W batt={state['battery_volts']:.1f}V "
+                    f"load={state['load_watts']:.0f}W grid_in={state['grid_import_watts']:.0f}W",
+                    flush=True,
+                )
+        except Exception as exc:
+            errors += 1
+            if errors <= 3 or errors % 20 == 0:  # don't flood the journal while the cable is bad
+                print(f"read error ({errors}): {exc}", flush=True)
+            if inv:
+                inv.close()
+                inv = None
+        time.sleep(max(0.5, poll - (time.monotonic() - started)))
+
+
+if __name__ == "__main__":
+    main()

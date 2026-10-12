@@ -1,0 +1,87 @@
+{
+  "site": {
+    "name": "My shed",
+    "latitude": 0.0,
+    "longitude": 0.0,
+    "timezone": "America/New_York",
+    "comment": "Set the shed's latitude/longitude in Settings > Site and hardware. Cloud backends refuse to command the car until it is within shed_radius_meters of this spot."
+  },
+  "array": {
+    "pv1": {
+      "panel_count": 2,
+      "panel_watts": 590,
+      "tilt": 35,
+      "azimuth": 180,
+      "note": "south"
+    },
+    "pv2": {
+      "panel_count": 2,
+      "panel_watts": 590,
+      "tilt": 35,
+      "azimuth": 180,
+      "note": "south"
+    },
+    "comment": "One entry per inverter PV input (MPPT). 2 x 590 W on each = 2360 W DC total. Azimuth 180 = south, tilt from horizontal. Editable in Settings > Solar array. Set pv2 panel_count to 0 if the second input is empty."
+  },
+  "batteries": {
+    "count": 2,
+    "amp_hours_each": 100,
+    "nominal_volts": 51.2,
+    "hard_floor_soc": 10,
+    "hard_stop_volts": 48.0,
+    "comment": "Eco-Worthy 48 V LiFePO4 (16S, 51.2 V nominal). The hard floor stops the car no matter what the web page says. The Sungold back-to-grid voltage must be set BELOW hard_stop_volts, or the inverter can switch the car onto the grid first."
+  },
+  "inverter": {
+    "model": "Sungold 10K",
+    "idle_watts": 110,
+    "shed_other_load_watts": 50,
+    "protocol": "srne",
+    "modbus_address": 1,
+    "modbus_baud": 9600,
+    "pv2_query": "QPIGS2",
+    "comment": "The Sungold SPH 10K is made by SRNE and speaks Modbus RTU on its USB-B port (protocol srne, 9600 baud, address from menu item 30). protocol pi30 is for Voltronic-style inverters (QPIGS over USB HID or RS232). idle_watts is the inverter's own draw. shed_other_load_watts is used only when no live load reading arrives. pv2_query is the PI30 command for the second PV input; SRNE reports both inputs by itself."
+  },
+  "tesla": {
+    "charge_voltage": 120,
+    "phases": 1,
+    "circuit_max_amps": 12,
+    "vin": "YOUR_VIN",
+    "comment": "circuit_max_amps is the wiring limit (12 A on a 15 A receptacle). The web page can lower max amps but never raise it past this."
+  },
+  "safety": {
+    "loop_seconds": 10,
+    "max_data_age_seconds": 30,
+    "grid_import_hard_stop_watts": 50,
+    "command_retry_seconds": 30,
+    "comment": "Inverter data older than max_data_age_seconds stops the car. Any grid use stops it at once."
+  },
+  "source": {
+    "mode": "file",
+    "watts_file": "live_watts.json",
+    "comment": "file reads live_watts.json written by sungold_monitor.py (in /run/solar). solar_assistant reads Solar Assistant MQTT instead; auto tries MQTT, then the file.",
+    "solar_assistant": {
+      "host": "127.0.0.1",
+      "port": 1883,
+      "username": "",
+      "password": "",
+      "topic_prefix": "solar_assistant/inverter_1"
+    }
+  },
+  "control": {
+    "only_at_shed": true,
+    "shed_radius_meters": 150,
+    "comment": "Cloud backends will not command the car when it is farther than this from the shed. Pause from the dashboard, ./disable.sh, or a DISABLED file."
+  },
+  "tesla_api": {
+    "backend": "dry_run",
+    "comment": "dry_run logs only. tessie is the easiest cloud backend. ble is fully local: tesla-control over Bluetooth, on this Pi or over SSH on a Pi Zero near the car (set ble.ssh_host). tesla_owner is legacy and Tesla may refuse it.",
+    "tessie_token": "",
+    "tesla_access_token": "",
+    "ble": {
+      "ssh_host": "pi@car-zero.local",
+      "command": "tesla-control",
+      "key_file": "/home/pi/tesla/private.pem",
+      "comment": "The Pi Zero next to the car, as set up by zero/prepare_zero_card.sh: USER@HOST from that script, and key_file is the path on the Zero. See BLUETOOTH.md."
+    }
+  }
+}

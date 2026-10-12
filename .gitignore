@@ -1,0 +1,37 @@
+# Secrets and per-install keys. Never commit these.
+config.json
+auth.json
+hotspot.txt
+zero/ble_ssh_key
+zero/ble_ssh_key.pub
+zero/private.pem
+zero/public.pem
+zero/known_hosts
+firstboot.conf
+.stamp
+
+# Built binary (see BLUETOOTH.md for the build command)
+zero/tesla-control
+
+# State written at runtime
+settings.json
+controller_state.json
+DISABLED
+history.db
+history.db.bak
+history.db-wal
+history.db-shm
+history.db.tmp
+energy_log.jsonl
+energy_log.jsonl.imported
+weekly_report.txt
+run/
+live_watts.json
+status.json
+charger.log
+sungold_state.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc

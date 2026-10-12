@@ -1,0 +1,86 @@
+# Raspberry Pi 4 setup
+
+The Pi 4 lives in the shed, close enough to the Sungold for a USB-A to USB-B printer cable. It stays on your home network.
+
+## 1. Card and first boot
+
+1. In Raspberry Pi Imager, choose **Raspberry Pi OS Lite (64-bit)**.
+2. In the settings gear, set the hostname `shed-pi`, a user and password, your Wi-Fi, SSH on, and the timezone America/New_York.
+3. Boot it and plug the USB-B cable from the Sungold into the Pi.
+
+## 2. Inverter settings (on the Sungold's own panel)
+
+The SPH 10K is an SRNE inverter; these are its menu item numbers.
+
+- Item 01, AC output mode: **SBU**
+- Item 04, battery-to-mains voltage threshold: **47 V or lower** (default 43.6 V), below the 48.0 V hard stop
+- Item 06, battery charge mode: the default **SNU** is fine (the Pi stops the car whenever the grid is in use); **OSO** if the grid should never touch the battery either
+- Item 30, RS485 address: **1** (what Settings → Inverter expects; change both if you change one)
+- Leave the Wi-Fi dongle out of its socket while the Pi is on the USB-B port. They share one serial line inside the inverter, and two masters on it means no replies to either.
+
+## 3a. Install before the first boot (fully headless)
+
+With the freshly imaged SD card still in your computer, run once:
+
+```bash
+bash prepare_card.sh /run/media/$USER/bootfs
+```
+
+It copies this folder onto the card's boot partition and tells the Pi to install itself on its first boot: wait for Wi-Fi and the internet, install, start the services, and print everything to `solar-install.log` on the boot partition. It also prints the dashboard password and the fallback hotspot password, so write those down. Then put the card in the Pi at the shed and power it up. About five minutes later the dashboard is at `http://shed-pi.local:8080`. Nothing ever needs a screen or keyboard.
+
+## 3b. Install over SSH
+
+If the Pi is already running, copy the folder over and run the installer:
+
+```bash
+scp -r solar_tesla_charger YOUR_USER@shed-pi.local:~/
+ssh YOUR_USER@shed-pi.local bash solar_tesla_charger/install.sh
+```
+
+It installs everything, starts both services, and ends by printing the dashboard address and a password:
+
+```
+ http://shed-pi.local:8080
+ http://192.168.1.40:8080
+ Password: amber-00-comet-00
+```
+
+You won't need SSH again for normal use. To update the code later, copy the folder again and run the same command. Your settings, password and energy history are kept.
+
+The first run also prepares the Pi for life in a shed, so you don't have to:
+
+- journal in RAM and no swap file, so the SD card is barely written
+- Wi-Fi power saving off, which is what usually makes a remote Pi vanish from the network
+- the Pi 4's hardware watchdog, so a locked-up kernel reboots itself within 15 s (needs one reboot after the first install; the installer says so)
+- a systemd watchdog on both services, so a hung loop is restarted after 5 minutes
+- a network watchdog: no network for 4 minutes bounces Wi-Fi; 8 minutes starts the Pi's own **fallback hotspot** `shed-pi` (password printed by the installer and shown on the Pi tab). Join it from a phone, open `http://10.42.0.1:8080`, and give the Pi a working Wi-Fi network on the Pi tab. Every 10 minutes the hotspot drops to retry the real network.
+- a **Pi tab** on the dashboard: addresses, Wi-Fi signal, temperature, service health, Wi-Fi scan and join, restart services, reboot, shut down. The Logs tab shows the system journal, so inverter cable problems are visible without SSH.
+
+Both services stay well under 1% CPU. There's no need for a fan; a passive heatsink case is enough even in summer.
+
+## Moving the Pi to the shed
+
+1. Dashboard → Pi → **Shut down Pi** (or `sudo poweroff`). Wait until the green light stops blinking, then unplug it.
+2. Plug the Sungold's USB-B cable into it, then power. It needs nothing else.
+3. Within two minutes it is back at `http://shed-pi.local:8080`. Settings, password and history are kept. If the dashboard shows "no inverter data", pick the port on Settings → Inverter connection.
+4. If it never shows up: wait 10 minutes, then look for the Wi-Fi network `shed-pi` on your phone. Join it and open `http://10.42.0.1:8080` to fix the Wi-Fi. SSH works there too: `ssh YOUR_USER@10.42.0.1`.
+
+## 4. Everything else is on the dashboard
+
+Log in, then:
+
+1. **Live** should show PV, battery volts, and **Inverter: battery** in green. If it doesn't, go to **Settings → Inverter connection**, pick the detected port (the Sungold's USB-B port shows up as `/dev/ttyUSB0`), and Save.
+2. Leave the car backend on **dry run** for a day. The Live tab's controller line and the Logs tab show what it would have done.
+3. **Settings → Car connection**: choose Tessie, enter the VIN and token, and Save. The charger switches within 10 seconds.
+4. **Settings → Dashboard password**: change the generated password if you like.
+
+## If something goes wrong
+
+- Inverter errors show in `journalctl -u sungold-monitor -f`:
+  - `NAK`: this firmware speaks a different protocol. Send the log line before changing anything.
+  - `bad CRC`: try once with the CRC check off in Settings. If the numbers look wrong, turn it back on.
+  - `no reply`: wrong port, or the cable is on the Wi-Fi dongle port.
+- Lost the password: `ssh YOUR_USER@shed-pi.local bash solar_tesla_charger/install.sh --reset-password`
+- Hard off: `sudo systemctl stop solar-tesla`. It stops the car first if the Pi started the session.
+- First boot never came up: put the card back in your computer and read `solar-install.log` on the boot partition.
+- To update the code later, either way works: copy the folder over SSH and run `bash install.sh`, or put the card in your computer, run `prepare_card.sh` again, and boot. The Pi sees that the card changed and re-installs, keeping config, passwords, settings and history.

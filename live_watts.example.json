@@ -1,0 +1,9 @@
+{
+  "pv_watts": 1600,
+  "battery_soc": 82,
+  "battery_volts": 53.2,
+  "load_watts": 140,
+  "grid_import_watts": 0,
+  "grid_active": false,
+  "inverter_mode": "B"
+}

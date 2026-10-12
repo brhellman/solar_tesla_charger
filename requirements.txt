@@ -1,0 +1,4 @@
+requests>=2.31
+pyserial>=3.5
+# Only for source.mode solar_assistant/auto, or SUNGOLD_MQTT=1
+paho-mqtt>=2.1

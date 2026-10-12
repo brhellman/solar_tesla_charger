@@ -1,0 +1,442 @@
+"""Paths and user settings shared by charger.py and sungold_monitor.py.
+
+Files that change every few seconds live in RUN_DIR, which is tmpfs
+(/run/solar) on the Pi so the SD card is not worn out. Files that must
+survive a reboot (settings, energy log, controller state) stay beside
+the script and are written only when something actually changes.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import socket
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+
+
+def _run_dir() -> Path:
+    wanted = os.environ.get("SOLAR_RUN_DIR")
+    if wanted:
+        path = Path(wanted)
+    elif os.access("/run/solar", os.W_OK):
+        path = Path("/run/solar")
+    else:
+        path = HERE / "run"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+RUN_DIR = _run_dir()
+
+# Volatile, tmpfs
+LIVE_PATH = RUN_DIR / "live_watts.json"
+STATUS_PATH = RUN_DIR / "status.json"
+LOG_PATH = RUN_DIR / "charger.log"
+INVERTER_STATE_PATH = RUN_DIR / "sungold_state.json"
+
+# Persistent, written rarely
+CONFIG_PATH = HERE / "config.json"  # holds the car token and VIN once set; kept out of git
+CONFIG_EXAMPLE_PATH = HERE / "config.example.json"
+SETTINGS_PATH = HERE / "settings.json"
+PAUSE_PATH = HERE / "DISABLED"
+ENERGY_PATH = HERE / "energy_log.jsonl"
+CONTROLLER_STATE_PATH = HERE / "controller_state.json"
+REPORT_PATH = HERE / "weekly_report.txt"
+AUTH_PATH = HERE / "auth.json"
+
+# SSH from this Pi to the Pi Zero near the car (ble backend). The key pair is
+# made on your computer by zero/prepare_zero_card.sh; the Zero trusts the
+# public half from its first boot.
+BLE_SSH_KEY = HERE / "zero" / "ble_ssh_key"
+
+
+def ssh_options() -> list[str]:
+    """ssh flags for unattended use: no prompts, our key, our known_hosts file."""
+    BLE_SSH_KEY.parent.mkdir(exist_ok=True)
+    opts = [
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", f"UserKnownHostsFile={BLE_SSH_KEY.parent / 'known_hosts'}",
+    ]  # fmt: skip
+    if BLE_SSH_KEY.exists():
+        opts += ["-i", str(BLE_SSH_KEY), "-o", "IdentitiesOnly=yes"]
+    return opts
+
+
+ZERO_IP_PATH = RUN_DIR / "zero_ip"
+
+
+def ssh_target(host: str) -> str:
+    """user@name with the name swapped for its last known IP when mDNS fails.
+
+    car-zero.local comes and goes with Wi-Fi mDNS; the Pi itself is usually
+    still there. The address is remembered in RUN_DIR whenever it resolves.
+    """
+    user, _, name = host.rpartition("@")
+    if not name:
+        return host
+    try:
+        ip = socket.getaddrinfo(name, 22, socket.AF_INET)[0][4][0]
+    except (socket.gaierror, OSError, IndexError):
+        try:
+            ip = ZERO_IP_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            return host
+        return f"{user}@{ip}" if user else ip
+    try:
+        if ZERO_IP_PATH.read_text(encoding="utf-8").strip() != ip:
+            raise OSError
+    except OSError:
+        try:
+            ZERO_IP_PATH.write_text(ip + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return host
+
+
+BATTERY_MODES = {
+    "sun_only": "Battery only bridges clouds while the sun is up",
+    "reserve": "Battery may run the car any time, down to the minimum SOC",
+    "drain": "Battery may run the car any time, down to the hard safety floor",
+}
+
+# Settings the web page may change: key -> (default, min, max, label).
+# Safety limits (grid stop, hard battery floor, circuit amps) are not here on
+# purpose. They live only in config.json.
+NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
+    "battery_min_soc": (40, 10, 100, "Battery minimum SOC for car use (%)"),
+    "battery_min_volts": (51.0, 48.0, 56.0, "Battery minimum volts when SOC is unknown (V)"),
+    "battery_assist_watts": (400, 0, 3000, "Most the battery may add for the car (W)"),
+    "sun_min_watts": (200, 0, 2000, "PV that counts as 'sun is up' (W)"),
+    "start_watts": (650, 100, 5000, "Surplus needed to start (W)"),
+    "keep_watts": (480, 0, 5000, "Surplus needed to keep charging (W)"),
+    "min_amps": (5, 1, 48, "Minimum charge amps"),
+    "max_amps": (12, 1, 48, "Maximum charge amps (capped by circuit)"),
+    "start_stop_cooldown_seconds": (300, 60, 3600, "Minimum time between start and stop (s)"),
+    "amp_step_cooldown_seconds": (45, 10, 600, "Minimum time between amp changes (s)"),
+    "smooth_seconds": (60, 0, 600, "Sun must hold this long before starting or raising amps (s)"),
+    "inverter_poll_seconds": (5, 2, 60, "Read the inverter every (s)"),
+}
+
+# Only real serial or HID devices may be chosen from the web page.
+PORT_PATTERN = re.compile(r"^(auto|/dev/(hidraw|ttyUSB|ttyACM)\d{1,2}|/dev/serial/by-id/[\w.:+-]+)$")
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "battery_mode": "sun_only",
+    "inverter_port": "auto",
+    "inverter_check_crc": True,
+    **{key: spec[0] for key, spec in NUMERIC_SETTINGS.items()},
+}
+
+
+def load_json(path: Path, default: Any = None) -> Any:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json.load(handle)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def write_json_atomic(path: Path, data: Any, indent: int | None = 2) -> None:
+    """Write via a temp file and rename so readers never see half a file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=indent)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def load_config() -> dict[str, Any]:
+    """config.json, or the committed config.example.json until the first save creates it."""
+    for path in (CONFIG_PATH, CONFIG_EXAMPLE_PATH):
+        try:
+            with path.open(encoding="utf-8") as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            continue
+    raise FileNotFoundError(f"neither {CONFIG_PATH} nor {CONFIG_EXAMPLE_PATH} exists")
+
+
+def sd_notify(message: str = "WATCHDOG=1") -> None:
+    """Ping systemd's watchdog. Does nothing when not started by systemd."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(address)
+            sock.sendall(message.encode())
+    except OSError:
+        pass
+
+
+def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
+    """Merge data over the defaults, clamp numbers, and raise on nonsense."""
+    clean = dict(DEFAULT_SETTINGS)
+    mode = data.get("battery_mode", clean["battery_mode"])
+    if mode not in BATTERY_MODES:
+        raise ValueError(f"battery_mode must be one of {sorted(BATTERY_MODES)}")
+    clean["battery_mode"] = mode
+    port = str(data.get("inverter_port", clean["inverter_port"])).strip()
+    if not PORT_PATTERN.match(port):
+        raise ValueError("inverter_port must be auto, /dev/hidrawN, /dev/ttyUSBN, /dev/ttyACMN or /dev/serial/by-id/...")
+    clean["inverter_port"] = port
+    clean["inverter_check_crc"] = bool(data.get("inverter_check_crc", True))
+    for key, (default, low, high, _label) in NUMERIC_SETTINGS.items():
+        value = data.get(key, default)
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key} must be a number") from None
+        if not low <= value <= high:
+            raise ValueError(f"{key} must be between {low:g} and {high:g}")
+        clean[key] = int(value) if float(default).is_integer() else value
+    circuit = int(config["tesla"]["circuit_max_amps"])
+    clean["max_amps"] = min(clean["max_amps"], circuit)
+    if clean["min_amps"] > clean["max_amps"]:
+        raise ValueError("min_amps is above max_amps")
+    if clean["keep_watts"] > clean["start_watts"]:
+        raise ValueError("keep_watts should not be above start_watts")
+    return clean
+
+
+def load_settings(config: dict[str, Any]) -> dict[str, Any]:
+    saved = load_json(SETTINGS_PATH, {}) or {}
+    try:
+        return validate_settings(saved, config)
+    except ValueError:
+        return validate_settings({}, config)
+
+
+def tail_lines(path: Path, count: int) -> list[str]:
+    """Last count lines of a file without reading the whole thing."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            end = handle.tell()
+            block = 8192
+            data = b""
+            while end > 0 and data.count(b"\n") <= count:
+                start = max(0, end - block)
+                handle.seek(start)
+                data = handle.read(end - start) + data
+                end = start
+    except FileNotFoundError:
+        return []
+    return data.decode("utf-8", errors="ignore").splitlines()[-count:]
+
+
+def list_ports() -> list[str]:
+    """Devices the inverter could be on, stable by-id names first."""
+    found = sorted(str(p) for p in Path("/dev/serial/by-id").glob("*")) if Path("/dev/serial/by-id").exists() else []
+    for pattern in ("hidraw*", "ttyUSB*", "ttyACM*"):
+        found += sorted(str(p) for p in Path("/dev").glob(pattern))
+    return [p for p in found if PORT_PATTERN.match(p)]
+
+
+# ---------------------------------------------------------------- system config
+# config.json fields the web page may edit: (group, path, kind, label, options).
+# Every value is checked against its range or pattern before it is written.
+
+BACKENDS = {
+    "dry_run": "Dry run: log decisions, never touch the car",
+    "tessie": "Tessie (cloud)",
+    "ble": "Bluetooth via tesla-control (local, this Pi or a Pi Zero)",
+    "tesla_owner": "Tesla owner API (legacy, may be refused)",
+}
+
+PROTOCOLS = {
+    "srne": "SRNE Modbus: Sungold SPH / 10K USB-B port (9600 baud)",
+    "pi30": "Voltronic PI30: QPIGS over USB HID or RS232 at 2400 baud",
+}
+
+CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
+    ("Inverter", ("inverter", "protocol"), "choice", "How the inverter talks", {"choices": PROTOCOLS}),
+    ("Inverter", ("inverter", "modbus_address"), "int", "Modbus address (inverter menu item 30)", {"min": 1, "max": 247}),
+    ("Inverter", ("inverter", "modbus_baud"), "int", "Modbus baud rate (9600 unless told otherwise)", {"min": 1200, "max": 115200}),
+    ("Car connection", ("tesla_api", "backend"), "choice", "How the Pi commands the car", {"choices": BACKENDS}),
+    ("Car connection", ("tesla", "vin"), "text", "Tesla VIN", {"pattern": r"[A-HJ-NPR-Z0-9]{17}|YOUR_VIN", "upper": True}),
+    ("Car connection", ("tesla_api", "tessie_token"), "secret", "Tessie access token", {}),
+    ("Car connection", ("tesla_api", "tesla_access_token"), "secret", "Tesla owner access token", {}),
+    ("Car connection", ("tesla_api", "ble", "ssh_host"), "text", "Pi Zero SSH host, e.g. pi@car-zero.local (blank = this Pi)",
+     {"pattern": r"([A-Za-z0-9_][\w.-]*@)?([A-Za-z0-9][\w.-]*)?"}),
+    ("Car connection", ("tesla_api", "ble", "key_file"), "text", "Bluetooth private key path on that machine",
+     {"pattern": r"([A-Za-z0-9_~/][\w./~-]*)?"}),
+    ("Car connection", ("tesla_api", "ble", "command"), "text", "tesla-control program", {"pattern": r"(/[\w./-]+/)?tesla-control"}),
+    ("Car connection", ("control", "only_at_shed"), "bool", "Cloud backends: only command the car at the shed", {}),
+    ("Car connection", ("control", "shed_radius_meters"), "number", "Shed radius (m)", {"min": 20, "max": 2000}),
+    ("Site and hardware", ("site", "latitude"), "number", "Shed latitude", {"min": -90, "max": 90}),
+    ("Site and hardware", ("site", "longitude"), "number", "Shed longitude", {"min": -180, "max": 180}),
+    ("Site and hardware", ("tesla", "charge_voltage"), "number", "Car circuit voltage (V)", {"min": 100, "max": 250}),
+    ("Site and hardware", ("tesla", "circuit_max_amps"), "int", "Circuit amp limit, from the wiring (A)", {"min": 5, "max": 48}),
+    ("Site and hardware", ("inverter", "idle_watts"), "number", "Inverter idle draw (W)", {"min": 0, "max": 500}),
+    ("Site and hardware", ("inverter", "shed_other_load_watts"), "number", "Other shed load if not measured (W)", {"min": 0, "max": 3000}),
+    ("Solar array", ("array", "pv1", "panel_count"), "int", "PV1: number of panels", {"min": 0, "max": 40}),
+    ("Solar array", ("array", "pv1", "panel_watts"), "number", "PV1: watts per panel", {"min": 10, "max": 1000}),
+    ("Solar array", ("array", "pv1", "tilt"), "number", "PV1: tilt from flat (degrees)", {"min": 0, "max": 90}),
+    ("Solar array", ("array", "pv1", "azimuth"), "number", "PV1: direction (degrees, 180 = south)", {"min": 0, "max": 360}),
+    ("Solar array", ("array", "pv2", "panel_count"), "int", "PV2: number of panels (0 = input not used)", {"min": 0, "max": 40}),
+    ("Solar array", ("array", "pv2", "panel_watts"), "number", "PV2: watts per panel", {"min": 10, "max": 1000}),
+    ("Solar array", ("array", "pv2", "tilt"), "number", "PV2: tilt from flat (degrees)", {"min": 0, "max": 90}),
+    ("Solar array", ("array", "pv2", "azimuth"), "number", "PV2: direction (degrees, 180 = south)", {"min": 0, "max": 360}),
+    ("Solar array", ("inverter", "pv2_query"), "text", "PI30 only: inverter command for PV2 (QPIGS2; blank if it has one input)",
+     {"pattern": r"[A-Z0-9]{0,10}", "upper": True}),
+    ("Safety limits", ("batteries", "hard_stop_volts"), "number",
+     "Hard stop battery volts (keep above the inverter's back-to-grid volts)", {"min": 44, "max": 54}),
+    ("Safety limits", ("batteries", "hard_floor_soc"), "int", "Hard floor SOC (%)", {"min": 5, "max": 60}),
+    ("Safety limits", ("safety", "grid_import_hard_stop_watts"), "number", "Stop on grid import above (W)", {"min": 0, "max": 300}),
+    ("Safety limits", ("safety", "max_data_age_seconds"), "int", "Stop if inverter data is older than (s)", {"min": 15, "max": 300}),
+]
+
+
+def array_watts(config: dict[str, Any]) -> dict[str, float]:
+    """Rated DC watts per PV input and in total, from config['array']."""
+    array = config.get("array", {})
+    out: dict[str, float] = {}
+    for name in ("pv1", "pv2"):
+        spec = array.get(name)
+        if isinstance(spec, dict):
+            out[name] = float(spec.get("panel_count", 0)) * float(spec.get("panel_watts", 0))
+    if not out:  # config from before the per-input layout
+        out = {"pv1": float(array.get("panel_count", 0)) * float(array.get("panel_watts", 0)), "pv2": 0.0}
+    out.setdefault("pv2", 0.0)
+    out["total"] = out["pv1"] + out["pv2"]
+    return out
+
+
+def _get(config: dict[str, Any], path: tuple[str, ...]) -> Any:
+    for key in path:
+        config = config.get(key, {}) if isinstance(config, dict) else {}
+    return None if config == {} else config
+
+
+def config_payload(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Field list for the web page. Secrets only say whether they are set."""
+    out = []
+    for group, path, kind, label, opts in CONFIG_FIELDS:
+        value = _get(config, path)
+        if kind == "secret":
+            value = bool(value)
+        out.append({"group": group, "key": ".".join(path), "kind": kind, "label": label, "value": value, **opts})
+    return out
+
+
+def apply_config_update(config: dict[str, Any], data: dict[str, Any]) -> dict[str, Any]:
+    """Return a new config with data ({"a.b": value}) applied, or raise ValueError."""
+    new = copy.deepcopy(config)
+    for group, path, kind, label, opts in CONFIG_FIELDS:
+        key = ".".join(path)
+        if key not in data:
+            continue
+        value = data[key]
+        if kind == "secret":
+            value = str(value or "").strip()
+            if not value:
+                continue  # blank means keep the current token
+            if len(value) > 4000 or any(c.isspace() for c in value):
+                raise ValueError(f"{label}: does not look like a token")
+        elif kind == "choice":
+            if value not in opts["choices"]:
+                raise ValueError(f"{label}: unknown choice")
+        elif kind == "bool":
+            value = bool(value)
+        elif kind == "text":
+            value = str(value or "").strip()
+            if opts.get("upper"):
+                value = value.upper()
+            if not re.fullmatch(opts["pattern"], value):
+                raise ValueError(f"{label}: not allowed: {value!r}")
+        else:
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f"{label}: must be a number") from None
+            if not opts["min"] <= value <= opts["max"]:
+                raise ValueError(f"{label}: must be between {opts['min']} and {opts['max']}")
+            if kind == "int":
+                value = int(value)
+        target = new
+        for part in path[:-1]:
+            target = target.setdefault(part, {})
+        target[path[-1]] = value
+    return new
+
+
+# ---------------------------------------------------------------- dashboard password
+# Salted PBKDF2 hash in auth.json. Sessions are signed cookies, so they survive
+# a restart, and changing the password logs everyone out.
+
+SESSION_DAYS = 30
+
+_auth_cache: tuple[int, Any] = (-1, None)
+
+
+def _load_auth() -> dict[str, Any] | None:
+    """auth.json, re-read only when its mtime changes (every request checks a session)."""
+    global _auth_cache
+    try:
+        mtime = AUTH_PATH.stat().st_mtime_ns
+    except FileNotFoundError:
+        return None
+    if mtime != _auth_cache[0]:
+        _auth_cache = (mtime, load_json(AUTH_PATH))
+    return _auth_cache[1]
+
+
+def _hash(password: str, salt: bytes) -> str:
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 200_000).hex()
+
+
+def set_password(password: str) -> None:
+    if len(password) < 6:
+        raise ValueError("password must be at least 6 characters")
+    salt = secrets.token_bytes(16)
+    write_json_atomic(AUTH_PATH, {"salt": salt.hex(), "hash": _hash(password, salt), "secret": secrets.token_hex(32)})
+
+
+def new_password() -> str:
+    """Readable random password, e.g. 'amber-7-river-42'."""
+    words = "amber cedar river maple stone ember falcon harbor meadow comet willow summit otter prairie cobalt".split()
+    return f"{secrets.choice(words)}-{secrets.randbelow(90) + 10}-{secrets.choice(words)}-{secrets.randbelow(90) + 10}"
+
+
+def check_password(password: str) -> bool:
+    auth = _load_auth()
+    if not auth:
+        return False
+    return hmac.compare_digest(_hash(password, bytes.fromhex(auth["salt"])), auth["hash"])
+
+
+def _sign(auth: dict[str, Any], expires: str) -> str:
+    key = bytes.fromhex(auth["secret"]) + auth["hash"].encode()
+    return hmac.new(key, expires.encode(), hashlib.sha256).hexdigest()
+
+
+def make_session() -> str:
+    auth = _load_auth()
+    expires = str(int(time.time()) + SESSION_DAYS * 86400)
+    return f"{expires}.{_sign(auth, expires)}"
+
+
+def check_session(token: str) -> bool:
+    auth = _load_auth()
+    if not auth or "." not in token:
+        return False
+    expires, signature = token.split(".", 1)
+    if not expires.isdigit() or int(expires) < time.time():
+        return False
+    return hmac.compare_digest(_sign(auth, expires), signature)

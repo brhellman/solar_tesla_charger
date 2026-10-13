@@ -14,6 +14,7 @@ Everything is done with the openssl command, which Raspberry Pi OS ships.
 from __future__ import annotations
 
 import datetime as dt
+import re
 import socket
 import ssl
 import subprocess
@@ -40,8 +41,27 @@ def wanted_sans() -> str:
     """The names the certificate must cover, as an openssl subjectAltName value."""
     host = socket.gethostname().split(".")[0]
     names = [f"DNS:{host}.local", f"DNS:{host}", "DNS:localhost"]
+    # The router's DNS may serve the Pi as host.<DHCP domain> (pfSense: register DHCP
+    # leases in the resolver). Cover that name too, so phones that cannot do mDNS
+    # across the Wi-Fi access points still get a clean padlock.
+    for domain in dhcp_domains():
+        names.append(f"DNS:{host}.{domain}")
     ips = sorted(set(pi.addresses() + [HOTSPOT_IP, "127.0.0.1"]))
     return ",".join(names + [f"IP:{ip}" for ip in ips])
+
+
+def dhcp_domains() -> list[str]:
+    """Search domains from resolv.conf, which DHCP fills in (empty when none)."""
+    try:
+        text = Path("/etc/resolv.conf").read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("search", "domain"):
+            out += [d.strip(".") for d in parts[1:] if "." in d and d not in ("local",) and re.fullmatch(r"[A-Za-z0-9.-]+", d)]
+    return list(dict.fromkeys(out))
 
 
 def _expires_soon(cert: Path) -> bool:

@@ -524,6 +524,7 @@ class Mqtt:
 LIVE_KEYS = (
     "pv_watts", "battery_soc", "battery_volts", "load_watts",
     "grid_import_watts", "grid_active", "inverter_mode", "time_epoch",
+    "charge_watts", "battery_charge_amps", "battery_discharge_amps",  # the bonus probe watches the battery's net power
 )  # fmt: skip
 
 

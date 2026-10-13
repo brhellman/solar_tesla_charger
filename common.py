@@ -128,6 +128,7 @@ BATTERY_MODES = {
 # purpose. They live only in config.json.
 NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
     "battery_min_soc": (40, 10, 100, "Battery minimum SOC for car use (%)"),
+    "car_limit_normal": (70, 50, 100, "Car charge limit, normal (%)"),
     "battery_min_volts": (51.0, 48.0, 56.0, "Battery minimum volts when SOC is unknown (V)"),
     "battery_assist_watts": (400, 0, 3000, "Most the battery may add for the car (W)"),
     "sun_min_watts": (200, 0, 2000, "PV that counts as 'sun is up' (W)"),
@@ -139,7 +140,13 @@ NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
     "amp_step_cooldown_seconds": (45, 10, 600, "Minimum time between amp changes (s)"),
     "smooth_seconds": (60, 0, 600, "Sun must hold this long before starting or raising amps (s)"),
     "inverter_poll_seconds": (5, 2, 60, "Read the inverter every (s)"),
+    # Bonus tier: when the shed battery is full, spare solar may take the car past its normal limit.
+    "bonus_car_limit": (80, 50, 100, "Bonus: car charge limit (%)"),
+    "bonus_shed_soc": (100, 50, 100, "Bonus: starts when the shed battery reaches (%)"),
+    "bonus_battery_floor_soc": (95, 10, 100, "Bonus: ends when the shed battery drops below (%)"),
+    "bonus_assist_watts": (300, 0, 3000, "Bonus: most the battery may add to steady the car (W)"),
 }
+BONUS_KEYS = tuple(k for k in NUMERIC_SETTINGS if k.startswith("bonus_"))
 
 # Only real serial or HID devices may be chosen from the web page.
 PORT_PATTERN = re.compile(r"^(auto|/dev/(hidraw|ttyUSB|ttyACM)\d{1,2}|/dev/serial/by-id/[\w.:+-]+)$")
@@ -148,6 +155,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "battery_mode": "sun_only",
     "inverter_port": "auto",
     "inverter_check_crc": True,
+    "bonus_enabled": False,
     **{key: spec[0] for key, spec in NUMERIC_SETTINGS.items()},
 }
 
@@ -210,6 +218,7 @@ def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str,
         raise ValueError("inverter_port must be auto, /dev/hidrawN, /dev/ttyUSBN, /dev/ttyACMN or /dev/serial/by-id/...")
     clean["inverter_port"] = port
     clean["inverter_check_crc"] = bool(data.get("inverter_check_crc", True))
+    clean["bonus_enabled"] = bool(data.get("bonus_enabled", False))
     for key, (default, low, high, _label) in NUMERIC_SETTINGS.items():
         value = data.get(key, default)
         try:
@@ -225,6 +234,10 @@ def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str,
         raise ValueError("min_amps is above max_amps")
     if clean["keep_watts"] > clean["start_watts"]:
         raise ValueError("keep_watts should not be above start_watts")
+    if clean["bonus_car_limit"] < clean["car_limit_normal"]:
+        raise ValueError("the bonus car limit must not be below the normal car limit")
+    if clean["bonus_battery_floor_soc"] > clean["bonus_shed_soc"]:
+        raise ValueError("the bonus battery floor must not be above the SOC that starts the bonus")
     return clean
 
 

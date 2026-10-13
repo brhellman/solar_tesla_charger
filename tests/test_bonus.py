@@ -1,0 +1,232 @@
+"""Checks for the bonus tier and the Pi-held car limit in charger.py.
+
+Run from the app folder:  python3 tests/test_bonus.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+TMP = Path(tempfile.mkdtemp(prefix="solar-bonus-"))
+os.environ["SOLAR_RUN_DIR"] = str(TMP / "run")
+
+import forecast  # noqa: E402
+import history  # noqa: E402
+import charger  # noqa: E402
+from common import validate_settings  # noqa: E402
+
+history.DB_PATH = TMP / "history.db"
+history.BACKUP_PATH = TMP / "history.db.bak"
+history.ENERGY_PATH = TMP / "energy_log.jsonl"
+forecast.CACHE_PATH = TMP / "forecast.json"
+forecast.expected_watts = lambda now=None: 1500.0  # a bright day unless a test says otherwise
+
+CONFIG = json.loads((HERE / "config.example.json").read_text())
+CONFIG["tesla_api"]["backend"] = "dry_run"
+WPA = CONFIG["tesla"]["charge_voltage"] * CONFIG["tesla"]["phases"]
+IDLE, OTHER = CONFIG["inverter"]["idle_watts"], CONFIG["inverter"]["shed_other_load_watts"]
+NOON = datetime(2026, 6, 1, 12, 0).timestamp()
+
+
+def settings(**over) -> dict:
+    base = {"battery_mode": "reserve", "bonus_enabled": True}
+    base.update(over)
+    return validate_settings(base, CONFIG)
+
+
+def plant(car_amps: int = 0, battery_watts: float | None = 0.0, soc: float = 100, pv: float | None = None) -> charger.Plant:
+    """A full battery throttles the panels: PV equals what is drawn plus what the battery takes."""
+    load = OTHER + car_amps * WPA
+    if pv is None:
+        pv = IDLE + load + (battery_watts or 0)
+    return charger.Plant(pv_watts=pv, battery_soc=soc, battery_volts=53.5, load_watts=load, grid_import_watts=0,
+                         grid_active=False, inverter_mode="B", source="test", age_seconds=1, battery_watts=battery_watts)
+
+
+def state(**over) -> charger.ControllerState:
+    st = charger.ControllerState(car_soc=70, car_limit=70, car_soc_time=NOON, car_ready=False, car_note="complete, 70% of 70%")
+    for k, v in over.items():
+        setattr(st, k, v)
+    return st
+
+
+def decide(st: charger.ControllerState, pl: charger.Plant, cfg: dict, now: float = NOON) -> charger.Decision:
+    return charger.decide(pl, st, CONFIG, cfg, deque(), now)
+
+
+def test_pi_holds_the_normal_limit() -> None:
+    cfg = settings()
+    # A car left at 80% by yesterday's bonus must not be topped up from the battery this morning.
+    st = state(charging=True, amps=7, car_ready=True, car_note="charging, 72% of 80%", car_soc=72, car_limit=80)
+    d = decide(st, plant(7, 500, soc=90), cfg)
+    assert d.action == "stop" and d.tag == "limit", d
+    st = state(car_soc=72, car_ready=True, car_note="stopped, 72% of 80%")
+    d = decide(st, plant(0, 500, soc=90), cfg)
+    assert d.action == "hold" and d.tag == "car", d
+    # Below the limit the normal path runs.
+    st = state(car_soc=60, car_ready=True, car_note="stopped, 60% of 70%")
+    d = decide(st, plant(0, 900, soc=90), cfg, now=NOON)
+    assert d.tag in {"start", "low"}, d
+
+
+def test_bonus_starts_at_minimum_and_probes_up() -> None:
+    cfg = settings()
+    # Battery full and floating: the panels only make what the shed draws, so no visible surplus.
+    st = state(bonus=True, car_ready=True, car_note="stopped, bonus, 70% of 80%", car_limit=80)
+    d = decide(st, plant(0, 20), cfg)
+    assert d.action == "start" and d.amps == cfg["min_amps"], d
+    # Charging at 5 A, the battery is not being drained, the cooldowns have passed: one more amp.
+    st = state(bonus=True, charging=True, amps=5, car_ready=True, car_note="charging, bonus, 71% of 80%", car_limit=80,
+               last_amp_change=NOON - 100, last_amp_down=NOON - 1000)
+    d = decide(st, plant(5, 20), cfg)
+    assert d.action == "set" and d.amps == 6 and "probe" in d.reason, d
+    # Right after a step down, no probe.
+    st.last_amp_down = NOON - 60
+    d = decide(st, plant(5, 20), cfg)
+    assert d.action == "hold", d
+    # Without a battery power reading there is nothing to probe with.
+    st.last_amp_down = NOON - 1000
+    d = decide(st, plant(5, None), cfg)
+    assert d.action == "hold", d
+    # At the amp ceiling, no probe.
+    st.amps = cfg["max_amps"]
+    d = decide(st, plant(cfg["max_amps"], 20), cfg)
+    assert d.action == "hold", d
+
+
+def test_bonus_steps_down_when_the_battery_drains() -> None:
+    cfg = settings()
+    st = state(bonus=True, charging=True, amps=6, car_ready=True, car_note="charging, bonus, 71% of 80%", car_limit=80,
+               last_amp_change=NOON - 100, last_amp_down=NOON - 1000)
+    # The probe to 6 A went too far: the battery gives 150 W. The amps follow the sun, not the assist.
+    d = decide(st, plant(6, -150), cfg)
+    assert d.action == "set" and d.amps == 5, d
+    # A cloud: the battery gives 250 W, inside the 300 W bonus assist, so the session survives at the minimum.
+    st.amps = 5
+    d = decide(st, plant(5, -250), cfg)
+    assert d.action == "hold" and d.amps == 5 and d.policy_ok, d
+    # Below the bonus floor the battery may not assist at all.
+    d = decide(st, plant(5, -250, soc=94), cfg)
+    assert d.policy_ok is False and "bonus floor" in d.reason, d
+
+
+def controller() -> charger.Controller:
+    c = charger.Controller(CONFIG)
+    c.state = state()
+    return c
+
+
+def test_bonus_arms_ends_and_resets() -> None:
+    c = controller()
+    cfg = settings()
+    st = c.state
+    st.bonus_day = datetime.fromtimestamp(NOON).date().isoformat()
+    # Not full yet: nothing.
+    assert c.update_bonus(NOON, plant(0, 400, soc=97), cfg) is None
+    # Full, sun up, car plugged in at its normal limit: raise the car's limit.
+    d = c.update_bonus(NOON, plant(0, 20, soc=100), cfg)
+    assert d is not None and d.action == "limit" and d.limit == 80 and d.amps == cfg["min_amps"], d
+    c.command(d, NOON)
+    assert st.bonus and st.car_limit_sent == 80 and st.car_limit == 80 and st.car_ready and st.car_note.startswith("stopped, bonus"), vars(st)
+    assert decide(st, plant(0, 20), cfg, NOON).action == "start"
+    # The bonus holds while the battery stays above its floor.
+    st.charging, st.amps = True, 6
+    assert c.update_bonus(NOON + 600, plant(6, -100, soc=97), cfg) is None and st.bonus
+    # Below the floor it ends, and the car's limit goes back to normal on the same loop.
+    d = c.update_bonus(NOON + 1200, plant(6, -300, soc=94), cfg)
+    assert not st.bonus and "bonus floor" in st.bonus_end_reason and st.car_limit_wanted == 70, vars(st)
+    assert d is not None and d.action == "limit" and d.limit == 70 and d.tag == "limit_reset", d
+    c.command(d, NOON + 1200)
+    assert st.car_limit_sent == 70
+    # Now the normal tier stops the car, which is past 70%.
+    st.car_soc = 74
+    d = decide(st, plant(6, -300, soc=94), cfg, NOON + 1210)
+    assert d.action == "stop" and d.tag == "limit" and "bonus ended" in d.reason, d
+    # No new attempt inside the retry window, even with the battery full again.
+    assert c.update_bonus(NOON + 1300, plant(0, 20, soc=100), cfg) is None
+    # After the window, a car at 74% may still take bonus solar up to 80%.
+    st.charging, st.amps, st.car_note = False, 0, "stopped, 74% of 70%"
+    d = c.update_bonus(NOON + 1200 + charger.BONUS_RETRY_SECONDS + 1, plant(0, 20, soc=100), cfg)
+    assert d is not None and d.limit == 80, d
+
+
+def test_bonus_blockers_and_new_day() -> None:
+    c = controller()
+    cfg = settings()
+    st = c.state
+    st.bonus_day = datetime.fromtimestamp(NOON).date().isoformat()
+    forecast.expected_watts = lambda now=None: 100.0  # evening: not worth a trial start
+    assert c.update_bonus(NOON, plant(0, 20, soc=100), cfg) is None
+    forecast.expected_watts = lambda now=None: None  # no forecast and no coordinates: PV alone must show the sun
+    assert c.update_bonus(NOON, plant(0, 20, soc=100), cfg) is None  # 180 W of throttled PV does not
+    forecast.expected_watts = lambda now=None: 1500.0
+    st.car_soc = 80
+    assert c.update_bonus(NOON, plant(0, 20, soc=100), cfg) is None  # already at the bonus limit
+    st.car_soc, st.car_note = 70, "disconnected, 70% of 70%"
+    assert c.update_bonus(NOON, plant(0, 20, soc=100), cfg) is None  # unplugged
+    st.car_note = "complete, 70% of 70%"
+    forecast.expected_watts = lambda now=None: 0.0
+    assert c.update_bonus(NOON, plant(0, 20, soc=100, pv=50), cfg) is None  # sun down
+    forecast.expected_watts = lambda now=None: 1500.0
+    assert c.update_bonus(NOON, plant(0, 20, soc=100), settings(bonus_enabled=False)) is None
+    # Switched off while armed: ends. A new day also ends it and resets the limit.
+    d = c.update_bonus(NOON, plant(0, 20, soc=100), cfg)
+    assert d is not None and d.action == "limit"
+    c.command(d, NOON)
+    assert st.bonus
+    c.update_bonus(NOON + 20, plant(0, 20, soc=100), settings(bonus_enabled=False))
+    assert not st.bonus and "switched off" in st.bonus_end_reason
+    c.state = st = state(bonus=True, bonus_day="2026-05-31", car_limit_sent=80, car_limit=80)
+    d = c.update_bonus(NOON, plant(0, 20, soc=99), cfg)  # 99%: not full, so the day's first job is the reset
+    assert not st.bonus and st.bonus_end_reason == "new day" and st.car_limit_wanted == 70
+    assert d is not None and d.limit == 70 and d.tag == "limit_reset", d
+    c.command(d, NOON)
+    assert st.car_limit_sent == 70 and st.bonus_retry_after <= NOON
+    # Full again later the same day: the bonus simply arms again.
+    d = c.update_bonus(NOON + 60, plant(0, 20, soc=100), cfg)
+    assert d is not None and d.limit == 80 and d.tag == "bonus", d
+    # A reset that keeps failing is tried a few times a day, then left to the Pi's own limit check.
+    c.state = st = state(bonus_day=st.bonus_day, car_limit_sent=80, car_limit_wanted=70, limit_tries=6)
+    assert c.update_bonus(NOON, plant(0, 20, soc=99), cfg) is None
+
+
+def test_sun_elevation() -> None:
+    from datetime import timezone
+
+    real = charger.forecast.sun_elevation
+    noon_utc = datetime(2026, 6, 21, 17, 0, tzinfo=timezone.utc).timestamp()  # 13:00 local time at 40 degrees north: high sun
+    midnight_utc = datetime(2026, 6, 21, 5, 0, tzinfo=timezone.utc).timestamp()
+    assert real(40.0, -75.0, noon_utc) > 60, real(40.0, -75.0, noon_utc)
+    assert real(40.0, -75.0, midnight_utc) < -10, real(40.0, -75.0, midnight_utc)
+
+
+def test_settings_rules() -> None:
+    try:
+        settings(bonus_car_limit=60, car_limit_normal=70)
+    except ValueError as exc:
+        assert "bonus car limit" in str(exc)
+    else:
+        raise AssertionError("bonus limit below normal limit was accepted")
+    try:
+        settings(bonus_battery_floor_soc=99, bonus_shed_soc=98)
+    except ValueError as exc:
+        assert "floor" in str(exc)
+    else:
+        raise AssertionError("floor above the start SOC was accepted")
+    assert settings()["bonus_enabled"] is True and settings(bonus_enabled=False)["bonus_enabled"] is False
+
+
+if __name__ == "__main__":
+    for name, fn in sorted(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print("ok", name)
+    print("all bonus tests passed")

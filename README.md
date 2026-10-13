@@ -54,6 +54,21 @@ Every policy number can be changed on the dashboard: minimum SOC, battery assist
 
 The SOC shown is the inverter's estimate from voltage. On LiFePO4 that's rough in the middle of the range, which is why each SOC limit also has a voltage limit.
 
+The Pi also holds the car to a charge limit of its own ("Car charge limit, normal", 70% by default), from the SOC the car reports, whatever limit is set in the car. That is what makes the bonus tier below safe.
+
+## Bonus charging when the shed battery is full (Settings tab)
+
+Off by default. Turned on, it adds a second tier on top of whichever battery policy is chosen, so no sun is wasted once the shed battery has nothing left to take:
+
+- The shed battery comes first. The bonus arms only when the battery reaches "starts when the shed battery reaches" (100%), the sun is up, and the car is plugged in below the bonus limit. With no forecast and a full battery the panels are throttled, so "sun is up" comes from the forecast when there is one, otherwise from the sun's height over the shed (needs the coordinates in Settings).
+- Arming means one Bluetooth (or cloud) command: the car's charge limit goes to "Bonus: car charge limit" (80%), with the amps set to the minimum first so a car that starts by itself starts gently.
+- A full battery hides the spare solar, because the inverter throttles the panels to the load. So the car starts at the minimum amps and the Pi probes upward one amp at a time while the battery is not being drained (less than 30 W out). A probe that went too far shows up as battery discharge; the amps step back down and the next probe waits 5 minutes. Clouds are handled the same way, with "Bonus: most the battery may add" (300 W) keeping the session alive through a short one.
+- The bonus ends when the battery drops below "Bonus: ends when the shed battery drops below" (95%), the sun goes, the car reaches the bonus limit, the car is unplugged, or the setting is turned off. The car's limit goes back to normal right away, and the next attempt waits 30 minutes. The normal tier takes over immediately, which for a car already past its normal limit means a stop.
+- Every new day starts with the normal limit and no bonus, so the battery keeps its reserve for the next day. If the car cannot be reached for the reset, the Pi tries a few times through the day and holds the limit itself in the meantime.
+- A bonus session shows as policy "bonus" in the sessions table and the 5-minute rows, and the Live tab says "Bonus charging at 6 A, shed full, spare solar to 80 %". Bonus starts and ends are events.
+
+The 80% is meant for a car normally kept at 70%: a few extra percent from sun that would otherwise be thrown away. Set the bonus limit to the normal limit to keep the ordering (battery first, then the car) without the extra charge.
+
 ## How a decision is made (every 10 s)
 
 - PV surplus = PV − inverter idle − other shed load. The car's own draw is taken back out of the inverter's load reading.
@@ -61,6 +76,7 @@ The SOC shown is the inverter's estimate from voltage. On LiFePO4 that's rough i
 - Starting and raising amps use the *worst* surplus of the last 60 s (smoothing), so a bright minute between clouds doesn't start the car. Lowering amps uses the current reading.
 - Start and stop are at least 5 minutes apart and amp changes 45 s apart, so a passing cloud doesn't cycle the car's contactor. Safety stops ignore both limits.
 - Every 2 minutes while the car should be charging, or while the shed load is big enough to be the car, the Pi asks the car what it is actually doing (Tessie, or `state charge` over Bluetooth). A car charging without us is taken over so the policy applies; a car that ignored a stop is counted correctly and stopped again. While the car is idle it is asked every 30 minutes, because a Bluetooth query can wake it. The Live tab shows the car's own charge level next to its watts.
+- With the bonus tier armed the amps follow the sun as in `sun_only`, plus the upward probe described above, and the car's limit is the bonus limit. The Pi's own limit check runs before anything else: a car at or past its limit is stopped, or left alone.
 - If a car command fails, it's retried every 30 s, and the failure shows in red on the dashboard. A command that hangs is given up after 25 s (cloud) or 40 s (Bluetooth), so a slow backend can't keep the grid check from running for long.
 
 ## Day to day
@@ -72,7 +88,7 @@ The SOC shown is the inverter's estimate from voltage. On LiFePO4 that's rough i
 - The Live tab says in one sentence what the charger is doing and since when ("Charging at 7 A", "Waiting for sun: 310 W surplus, needs 650 W", "Holding off: inverter is using the grid", "Car full"), with the raw decision under "details". A red banner on every tab says when the inverter is quiet, the charger is not running or the Pi at the car is unreachable. A "Today" card gives the day's sun, car, battery and grid numbers with yesterday for comparison.
 - Solar forecast: once an hour the reader asks forecast.solar (free, no account) for the expected watts and kWh for today and tomorrow, for the panels, tilt and direction in Settings › Solar array. It shows on the Today card, as a dotted line on the day chart, and as a "Forecast" column in the Days table, so over time you can see how the forecast compared with what the sun did. It sends the shed's coordinates and array size to forecast.solar; turn it off in Settings › Site and hardware if you'd rather not.
 - Day zoom: on the Stats tab, tap any bar in the per-day chart to see that day's curve (sun, load, car, battery %, forecast), with ‹ › arrows to step through days and "today" to come back.
-- Updates: `./update.sh` from your computer. Pi tab › "Download backup" for the files a new card needs.
+- Updates: `./update.sh` from your computer. Pi tab › "Download backup" for the files a new card needs. What is installed shows in the footer of every tab as "build 143 (302ea18) 2026-10-13 06:40": the build number is the commit count, then the commit and its date, written by `update.sh`.
 - History: the Stats tab. Pick 7 days, 30 days, 3 months, a year or everything and it shows totals (PV per input, car, car-from-battery, grid, sun hours, peak, best day), a per-day or per-month bar chart, today's watts through the day, the hours the car was not charging and why, the charging sessions (length, max amps, kWh, from battery, policy, car SOC, why it ended), a table with each day's PV1, PV2, peak, sun hours, car, grid, lowest SOC, lowest voltage, max temperature and hours without data, and the latest events. Buttons download CSV for a spreadsheet: one row per day, the raw 5-minute rows, all sessions, all events. A text version of the last 7 days: `.venv/bin/python charger.py --report`.
 - Both PV inputs: the SRNE registers report PV1 and PV2 separately, so the Live tab shows both without any setting. (With the PI30 protocol the reader asks for the second MPPT with `QPIGS2`, Settings → Solar array; blank it if that inverter has one input.) Panel count, watts, tilt and direction per input live in the same section so the "% of rated" figure and the long-term numbers mean something.
 - Inverter protocol: Settings → Inverter. `srne` is the Sungold SPH / 10K (USB-B port, 9600 baud, Modbus address from the inverter's menu item 30, normally 1). `pi30` is for Voltronic-style inverters. The USB-B port is shared with the inverter's Wi-Fi dongle socket and RS485 port: use one of them, not two, or the two masters talk over each other and nothing answers.
@@ -104,4 +120,4 @@ Anything local can feed the controller instead of the USB reader by writing `liv
 
 ## Tests
 
-`python3 tests/test_history.py` (or `python3 -m pytest tests/`) checks the history recorder, the day and session queries, the config snapshot's secret scrubbing and the SRNE temperature parsing against a throwaway database. No hardware needed.
+`python3 tests/test_history.py` and `python3 tests/test_bonus.py` (or `python3 -m pytest tests/`) check the bonus tier and the Pi-held car limit, the history recorder, the day and session queries, the config snapshot's secret scrubbing and the SRNE temperature parsing against a throwaway database. No hardware needed.

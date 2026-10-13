@@ -104,7 +104,7 @@ HOURS_LABELS = {
 ENDED_LABELS = {
     "stop": "not enough sun (surplus below the keep level)", "hard": "hard stop", "pause": "paused",
     "exit": "charger service stopped", "no_data": "no inverter data", "cleared": "car finished or was unplugged",
-    "away": "car left the shed", "another start": "another start",
+    "away": "car left the shed", "another start": "another start", "limit": "car reached its charge limit",
 }
 
 
@@ -258,7 +258,7 @@ class Recorder:
         if fresh:
             if car.get("car_soc") is not None:
                 a["car_soc"], a["car_limit"] = car.get("car_soc"), car.get("car_limit")
-            a.setdefault("policies", Counter())[str(car.get("battery_mode") or "?")] += dt
+            a.setdefault("policies", Counter())["bonus" if car.get("bonus") else str(car.get("battery_mode") or "?")] += dt
         a.setdefault("modes", Counter())[state.get("inverter_mode") or "?"] += dt
 
     def flush(self) -> None:

@@ -126,6 +126,44 @@ def start_background(load_config: Any) -> None:
     threading.Thread(target=run, daemon=True, name="forecast").start()
 
 
+def expected_watts(now: float | None = None) -> float | None:
+    """What the array should be making right now by the latest forecast, or None without one.
+
+    The charger uses it to decide whether a bonus trial start is worth it when a full
+    battery hides the real PV potential."""
+    watts = cached().get("watts") or []
+    if not watts:
+        return None
+    now = time.time() if now is None else now
+    before = [(t, w) for t, w in watts if t <= now]
+    after = [(t, w) for t, w in watts if t > now]
+    if not before or not after:
+        return 0.0 if (before and now - before[-1][0] <= 7200) or (after and after[0][0] - now <= 7200) else None
+    (t0, w0), (t1, w1) = before[-1], after[0]
+    if t1 - t0 > 7200:
+        return None
+    return float(w0 + (w1 - w0) * (now - t0) / (t1 - t0))
+
+
+def sun_elevation(lat: float, lon: float, now: float | None = None) -> float:
+    """The sun's height above the horizon in degrees (NOAA approximation, good to about a degree).
+    Lets the charger know the sun is up when a full battery has throttled the panels."""
+    import math
+    from datetime import timezone
+
+    stamp = datetime.fromtimestamp(time.time() if now is None else now, tz=timezone.utc)
+    minutes = stamp.hour * 60 + stamp.minute + stamp.second / 60
+    gamma = 2 * math.pi / 365 * (stamp.timetuple().tm_yday - 1 + (stamp.hour - 12) / 24)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(gamma) - 0.032077 * math.sin(gamma)
+                       - 0.014615 * math.cos(2 * gamma) - 0.040849 * math.sin(2 * gamma))
+    decl = (0.006918 - 0.399912 * math.cos(gamma) + 0.070257 * math.sin(gamma) - 0.006758 * math.cos(2 * gamma)
+            + 0.000907 * math.sin(2 * gamma) - 0.002697 * math.cos(3 * gamma) + 0.00148 * math.sin(3 * gamma))
+    hour_angle = math.radians((minutes + eqtime + 4 * lon) / 4 - 180)
+    lat_r = math.radians(lat)
+    cos_zenith = math.sin(lat_r) * math.sin(decl) + math.cos(lat_r) * math.cos(decl) * math.cos(hour_angle)
+    return 90 - math.degrees(math.acos(max(-1.0, min(1.0, cos_zenith))))
+
+
 def summary() -> dict[str, Any]:
     """For the dashboard: today's and tomorrow's kWh and today's hourly watts."""
     data = cached()

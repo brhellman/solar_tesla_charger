@@ -922,7 +922,16 @@ HTML = """<!doctype html>
         <div class="hint" id="modehint"></div>
         <div class="fields" id="fields"></div>
         <p class="hint">To run the car from the battery at night, choose reserve or drain and set
-        battery assist above the car's minimum (5 A at 120 V is 600 W) plus the shed's idle load.</p>
+        battery assist above the car's minimum (5 A at 120 V is 600 W) plus the shed's idle load.
+        The Pi holds the car to the normal limit itself, whatever limit is set in the car.</p>
+        <div class="k" style="margin-top:0.4rem">Bonus charging when the shed battery is full</div>
+        <label style="display:flex; gap:0.5rem; align-items:center">
+          <input type="checkbox" id="bonus_enabled" style="width:auto"> Once the shed battery is full and the sun is up, let spare solar take the car past its normal limit</label>
+        <div class="fields" id="bonus-fields"></div>
+        <p class="hint">The shed battery comes first. When it is full, the Pi raises the car's limit, starts the car at the minimum amps and
+        probes upward one amp at a time while the battery is not being drained. The battery may add a little to steady the car through
+        a cloud, but the bonus ends when the battery drops below its floor, when the sun goes, or when the car reaches the bonus limit,
+        and the car's limit goes back to normal. Every new day starts with the normal limit. A bonus session shows as policy "bonus" in the sessions table.</p>
         <div class="row" style="align-items:center"><button class="btn" type="submit">Save</button><span id="msg"></span></div>
       </form>
     </div>
@@ -1003,7 +1012,8 @@ HTML = """<!doctype html>
     </div>
   </section>
 </main>
-<footer>Same Wi-Fi as the Pi. Add to Home Screen for a full-screen icon. Nothing here leaves your network.</footer>
+<footer>Same Wi-Fi as the Pi. Add to Home Screen for a full-screen icon. Nothing here leaves your network.<br>
+<span class="version" title="What is installed on the Pi: build number, commit and date from update.sh">Shed Solar <!--VERSION--></span></footer>
 <script>
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
@@ -1100,6 +1110,10 @@ function headline(st, chargerStale) {
   if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + since;
   if (tag === 'cooldown') return (st.charging ? 'Would stop, waiting out the cooldown' : 'Enough sun, waiting out the start/stop cooldown') + since;
   if (tag === 'stop') return 'Stopping: not enough sun (below ' + Math.round(st.keep_watts || 0) + ' W)';
+  if (tag === 'limit') return 'Stopping: the car is at its ' + (st.car_limit_held || '') + ' % limit';
+  if (tag === 'bonus') return 'Shed battery full: raising the car limit for bonus solar';
+  if (tag === 'limit_reset') return 'Setting the car limit back to ' + (st.car_limit_wanted || '') + ' %';
+  if (st.charging && st.bonus) return 'Bonus charging at ' + st.amps + ' A <small>shed full, spare solar to ' + (st.car_limit_held || '') + ' %' + (st.policy_ok === false ? ', battery policy is blocking' : '') + '</small>' + since;
   if (st.charging) return 'Charging at ' + st.amps + ' A' + (st.policy_ok === false ? ' <small>sun only, battery policy is blocking</small>' : '') + since;
   return (st.action || '') + since;
 }
@@ -1177,7 +1191,7 @@ async function tick() {
     paused = !!st.paused;
     $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
     $('pausefor').style.display = paused ? 'none' : '';
-    $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + ' \\u00b7 ' + (st.backend || '');
+    $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + (st.bonus ? ' + bonus' : (st.bonus_enabled ? ' \\u00b7 bonus armed' : '')) + ' \\u00b7 ' + (st.backend || '');
     $('headline').innerHTML = headline(st, chargerStale);
     $('headline').className = 'headline' + (chargerStale || st.tag === 'hard' || st.tag === 'no_data' || zeroDown ? ' bad' : '');
     $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
@@ -1386,9 +1400,12 @@ async function loadSettings() {
   $('inverter_port').value = schema.settings.inverter_port;
   $('inverter_check_crc').checked = schema.settings.inverter_check_crc;
   $('porthint').textContent = schema.ports.length ? 'Detected: ' + schema.ports.join(', ') : 'No inverter cable detected right now.';
-  $('fields').innerHTML = Object.entries(schema.fields).map(([k, f]) =>
-    '<label>' + f.label + '<input type="number" step="any" id="f-' + k + '" min="' + f.min + '" max="' + f.max +
-    '" value="' + schema.settings[k] + '"></label>').join('');
+  const field = ([k, f]) => '<label>' + f.label.replace(/^Bonus: /, '') + '<input type="number" step="any" id="f-' + k + '" min="' + f.min + '" max="' + f.max +
+    '" value="' + schema.settings[k] + '"></label>';
+  const entries = Object.entries(schema.fields);
+  $('fields').innerHTML = entries.filter(([k]) => !k.startsWith('bonus_')).map(field).join('');
+  $('bonus-fields').innerHTML = entries.filter(([k]) => k.startsWith('bonus_')).map(field).join('');
+  $('bonus_enabled').checked = !!schema.settings.bonus_enabled;
   let html = '', group = '';
   for (const f of schema.system) {
     if (f.group !== group) {
@@ -1445,7 +1462,7 @@ async function logout() {
 async function save(ev) {
   ev.preventDefault();
   const body = {battery_mode: $('battery_mode').value, inverter_port: $('inverter_port').value,
-                inverter_check_crc: $('inverter_check_crc').checked};
+                inverter_check_crc: $('inverter_check_crc').checked, bonus_enabled: $('bonus_enabled').checked};
   for (const k of Object.keys(schema.fields)) body[k] = Number($('f-' + k).value);
   try {
     await postJSON('/api/settings', body);
@@ -1861,7 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._json({"ok": False, "result": str(exc)})
         elif path in {"/", "/index.html"}:
-            self._send(HTML.encode(), "text/html; charset=utf-8")
+            self._send(HTML.replace("<!--VERSION-->", html.escape(pi.version())).encode(), "text/html; charset=utf-8")
         else:
             self._json({"error": "not found"}, 404)
 

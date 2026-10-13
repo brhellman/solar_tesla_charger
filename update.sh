@@ -10,7 +10,8 @@ cd "$(dirname "$0")"
 TARGET=${1:-$USER@shed-pi.local}
 command -v rsync >/dev/null || { echo "rsync is needed on this computer"; exit 1; }
 if git rev-parse --git-dir >/dev/null 2>&1; then
-  git log -1 --format='%h %ci' > VERSION
+  # "build 143 (302ea18) 2026-10-13 06:40": the commit count is the build number, shown in the dashboard footer.
+  printf 'build %s (%s) %s\n' "$(git rev-list --count HEAD)" "$(git log -1 --format=%h)" "$(git log -1 --format=%ci | cut -c1-16)" > VERSION
 else
   date '+files from %Y-%m-%d %H:%M' > VERSION
 fi

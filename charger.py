@@ -34,6 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+import forecast
 import history
 from common import (
     CHECK_CAR_PATH,
@@ -61,6 +62,13 @@ LOG_MAX_BYTES = 512 * 1024
 # a failed command is retried after command_retry_seconds anyway.
 CLOUD_TIMEOUT = 25
 BLE_TIMEOUT = 40
+# Bonus tier: a probe (one more amp) is allowed while the shed battery is being drained by
+# less than this, and not within this long of the last step down.
+BONUS_PROBE_DRAIN_WATTS = 30
+BONUS_PROBE_BACKOFF_SECONDS = 300
+BONUS_RETRY_SECONDS = 1800  # after a bonus session ends, before the next attempt
+BONUS_LIMIT_RETRY_SECONDS = 600  # between attempts to change the car's limit after a failure
+SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
 
 
 def log(message: str) -> None:
@@ -98,17 +106,19 @@ class Plant:
     source: str
     age_seconds: float
     note: str = ""
+    battery_watts: float | None = None  # + charging the shed battery, - discharging it; None if the source cannot say
 
 
 @dataclass
 class Decision:
-    action: str  # start | set | stop | hold
+    action: str  # start | set | stop | hold | limit
     amps: int
     surplus_watts: float
     reason: str
     tag: str  # short, stable label used to decide when to log a hold
     urgent: bool = False  # safety stop that ignores the start/stop cooldown
     policy_ok: bool = True  # battery policy allowed the battery to assist
+    limit: int | None = None  # limit: the charge limit (%) to send to the car
 
 
 @dataclass
@@ -129,11 +139,22 @@ class ControllerState:
     car_soc: float | None = None
     car_limit: int | None = None
     car_soc_time: float = 0.0  # when car_soc was last read from the car
+    # Bonus tier (see update_bonus): spare solar past the car's normal limit while the shed battery is full.
+    bonus: bool = False
+    bonus_day: str = ""  # local date the bonus was last armed or reset; a new day puts the car limit back
+    bonus_retry_after: float = 0.0  # no new bonus attempt before this
+    bonus_end_reason: str = ""
+    car_limit_wanted: int | None = None  # the charge limit we want the car to have
+    car_limit_sent: int | None = None  # the last limit the car accepted from us
+    last_limit_try: float = 0.0
+    limit_tries: int = 0  # failed limit changes today
+    last_amp_down: float = 0.0  # when amps last went down (a bonus probe waits a while after that)
 
     # car_ready/car_note too: a restart must not forget that the car said "complete"
     # and start sending commands to a full, sleeping car.
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
-               "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note")
+               "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
+               "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -172,6 +193,13 @@ class WattsFile:
             age = time.time() - float(data.get("time_epoch") or mtime)
             if age > max_age:
                 raise RuntimeError(f"{path} is {age:.0f}s old")
+            volts = _maybe_float(data.get("battery_volts")) or 0.0
+            charge = _maybe_float(data.get("charge_watts"))
+            if charge is None and data.get("battery_charge_amps") is not None:
+                charge = float(data["battery_charge_amps"]) * volts
+            battery_watts = None
+            if charge is not None:
+                battery_watts = charge - float(data.get("battery_discharge_amps") or 0) * volts
             return Plant(
                 pv_watts=max(0.0, float(data["pv_watts"])),
                 battery_soc=_maybe_float(data.get("battery_soc")),
@@ -183,6 +211,7 @@ class WattsFile:
                 source="file",
                 age_seconds=age,
                 note=f"{path}",
+                battery_watts=battery_watts,
             )
         return None
 
@@ -307,7 +336,7 @@ class Tesla:
 
     def apply(self, decision: Decision) -> str:
         if self.backend == "dry_run":
-            return f"dry-run {decision.action} {decision.amps}A"
+            return f"dry-run limit {decision.limit}%" if decision.action == "limit" else f"dry-run {decision.action} {decision.amps}A"
         if self.backend == "tessie":
             return self._tessie(decision)
         if self.backend == "tesla_owner":
@@ -334,8 +363,11 @@ class Tesla:
         return response.json()
 
     def _tessie(self, decision: Decision) -> str:
-        if decision.action in {"start", "set"}:
+        if decision.action in {"start", "set"} or (decision.action == "limit" and decision.amps):
             self._tessie_get("command/set_charging_amps", amps=decision.amps, wait_for_completion="true")
+        if decision.action == "limit":
+            self._tessie_get("command/set_charge_limit", percent=decision.limit, wait_for_completion="true")
+            return f"tessie limit {decision.limit}% ok"
         if decision.action == "start":
             self._tessie_get("command/start_charging", wait_for_completion="true")
         elif decision.action == "stop":
@@ -370,10 +402,13 @@ class Tesla:
 
         headers = self._owner_headers()
         base = f"https://owner-api.teslamotors.com/api/1/vehicles/{self._owner_vehicle_id(headers)}/command"
-        if decision.action in {"start", "set"}:
+        if decision.action in {"start", "set"} or (decision.action == "limit" and decision.amps):
             requests.post(
                 f"{base}/set_charging_amps", headers=headers, json={"charging_amps": decision.amps}, timeout=CLOUD_TIMEOUT
             ).raise_for_status()
+        if decision.action == "limit":
+            requests.post(f"{base}/set_charge_limit", headers=headers, json={"percent": decision.limit}, timeout=CLOUD_TIMEOUT).raise_for_status()
+            return f"owner-api limit {decision.limit}% ok"
         command = {"start": "charge_start", "stop": "charge_stop"}.get(decision.action)
         if command:
             requests.post(f"{base}/{command}", headers=headers, json={}, timeout=CLOUD_TIMEOUT).raise_for_status()
@@ -397,6 +432,10 @@ class Tesla:
             "start": [["charging-set-amps", str(decision.amps)], ["charging-start"]],
             "set": [["charging-set-amps", str(decision.amps)]],
             "stop": [["charging-stop"]],
+            # A limit change usually finds the car asleep at "complete", so wake it first. Amps go
+            # in before the limit: a car whose limit rises above its charge starts by itself.
+            "limit": [["wake"], *([["charging-set-amps", str(decision.amps)]] if decision.amps else []),
+                      ["charging-set-limit", str(decision.limit)]],
         }[decision.action]
         for step in steps:
             proc = subprocess.run(self._ble_argv(*step), capture_output=True, text=True, timeout=BLE_TIMEOUT)
@@ -407,6 +446,8 @@ class Tesla:
                     continue
                 raise RuntimeError(f"tesla-control {step[0]}: {out[-200:]}")
         where = ble.get("ssh_host") or "this Pi"
+        if decision.action == "limit":
+            return f"ble via {where} limit {decision.limit}% ok"
         return f"ble via {where} {decision.action} {decision.amps}A ok"
 
     # What the car says about itself, without waking it.
@@ -487,8 +528,23 @@ def hard_stop_reason(plant: Plant, config: dict[str, Any]) -> str:
     return ""
 
 
+def sun_up(plant: Plant, config: dict[str, Any], settings: dict[str, Any], now: float) -> bool:
+    """Is there daylight to use? PV alone cannot say once a full battery throttles the panels,
+    so the forecast, or the sun's height over the shed, answers when PV reads low."""
+    if plant.pv_watts >= settings["sun_min_watts"]:
+        return True
+    expected = forecast.expected_watts(now)
+    if expected is not None:
+        return expected >= settings["sun_min_watts"]
+    site = config.get("site", {})
+    lat, lon = float(site.get("latitude") or 0), float(site.get("longitude") or 0)
+    if abs(lat) > 0.01 or abs(lon) > 0.01:
+        return forecast.sun_elevation(lat, lon, now) > SUN_UP_DEGREES
+    return False
+
+
 def budget(
-    plant: Plant, state: ControllerState, config: dict[str, Any], settings: dict[str, Any]
+    plant: Plant, state: ControllerState, config: dict[str, Any], settings: dict[str, Any], now: float | None = None
 ) -> tuple[float, float, bool, str]:
     """PV surplus for the car, how much the battery may add by policy, whether policy allowed it, and why."""
     inverter = config["inverter"]
@@ -506,6 +562,15 @@ def budget(
     soc, volts = plant.battery_soc, plant.battery_volts
     if soc is None and volts is None:
         return pv_surplus, 0.0, False, reason + ", no battery reading, PV only"
+    if state.bonus:
+        # Shed battery full, car past its normal limit: surplus only, the battery just steadies the car.
+        floor = settings["bonus_battery_floor_soc"]
+        ok = soc is None or soc >= floor
+        why = f"SOC {soc:.0f}% {'>=' if ok else '<'} bonus floor {floor}%" if soc is not None else "SOC unknown"
+        if ok and not sun_up(plant, config, settings, time.time() if now is None else now):
+            ok, why = False, "sun is down"
+        assist = float(settings["bonus_assist_watts"]) if ok else 0.0
+        return pv_surplus, assist, ok, reason + f", bonus: {why}, assist {assist:.0f} W"
     if mode == "drain":
         ok, why = True, "above hard floor"
     elif soc is not None:
@@ -543,14 +608,25 @@ def decide(
     if not state.car_ready and not state.charging:
         return Decision("hold", 0, 0, f"car {state.car_note}", "car")
 
+    # The Pi keeps the car's limit itself, so a limit left high by the bonus tier cannot
+    # let the shed battery top the car up the next morning.
+    limit = car_limit(state, settings)
+    if state.car_soc is not None and state.car_soc >= limit:
+        why = f"car {state.car_soc:.0f}% is at the {limit}% limit"
+        if state.bonus_end_reason and not state.bonus:
+            why += f"; bonus ended: {state.bonus_end_reason}"
+        if state.charging:
+            return Decision("stop", 0, 0, why, "limit")
+        return Decision("hold", 0, 0, why, "car")
+
     tesla = config["tesla"]
     watts_per_amp = tesla["charge_voltage"] * tesla["phases"]
     min_amps, max_amps = int(settings["min_amps"]), int(settings["max_amps"])
 
-    pv_surplus, assist, ok, reason = budget(plant, state, config, settings)
+    pv_surplus, assist, ok, reason = budget(plant, state, config, settings, now)
     available = pv_surplus + assist
-    # In sun_only the amps follow the sun; the battery only keeps a session alive.
-    basis = pv_surplus if settings["battery_mode"] == "sun_only" else available
+    # In sun_only and in the bonus tier the amps follow the sun; the battery only keeps a session alive.
+    basis = pv_surplus if settings["battery_mode"] == "sun_only" or state.bonus else available
 
     # Upward moves use the worst reading of the last smooth_seconds, so one
     # bright minute between clouds does not start the car or raise amps.
@@ -564,17 +640,35 @@ def decide(
 
     cooled = now - state.last_start_stop >= settings["start_stop_cooldown_seconds"]
     amp_cooled = now - state.last_amp_change >= settings["amp_step_cooldown_seconds"]
-    decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason)
+    # A full shed battery makes the inverter throttle the panels, so spare solar is invisible
+    # until the car draws it. In the bonus tier the car starts at the minimum and probes upward
+    # one amp at a time while the battery is not being drained; the normal step-down logic
+    # answers a probe that went too far, and the next probe waits a while after that.
+    probe = (state.bonus and ok and plant.battery_watts is not None and plant.battery_watts >= -BONUS_PROBE_DRAIN_WATTS
+             and now - state.last_amp_down >= BONUS_PROBE_BACKOFF_SECONDS)
+    decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason,
+                            bonus=state.bonus and ok, probe=probe)
     decision.policy_ok = ok
     return decision
+
+
+def car_limit(state: ControllerState, settings: dict[str, Any]) -> int:
+    """The charge limit (%) the Pi holds the car to right now."""
+    return int(settings["bonus_car_limit"] if state.bonus else settings["car_limit_normal"])
 
 
 def _decide_amps(
     state: ControllerState, settings: dict[str, Any], basis: float, steady: float, available: float,
     amps_for: Callable[[float], int], cooled: bool, amp_cooled: bool, min_amps: int, reason: str,
+    bonus: bool = False, probe: bool = False,
 ) -> Decision:
     if not state.charging:
         target = amps_for(steady)
+        if bonus and target < min_amps:
+            # Spare solar cannot be seen while the full battery throttles the panels: try the minimum.
+            if cooled:
+                return Decision("start", min_amps, basis, reason + f" | bonus: try {min_amps} A", "start")
+            return Decision("hold", 0, basis, reason + " | bonus ready, start/stop cooldown", "cooldown")
         if steady >= settings["start_watts"] and target >= min_amps:
             if cooled:
                 return Decision("start", target, basis, reason + f" | start at {target} A", "start")
@@ -589,6 +683,8 @@ def _decide_amps(
     target = max(min_amps, amps_for(basis))
     if target > state.amps:
         target = max(state.amps, min(target, amps_for(steady)))
+    if probe and target <= state.amps < int(settings["max_amps"]) and amp_cooled:
+        return Decision("set", state.amps + 1, basis, reason + f" | bonus probe {state.amps + 1} A", "set")
     if target != state.amps and amp_cooled:
         return Decision("set", target, basis, reason + f" | set {target} A", "set")
     return Decision("hold", state.amps, basis, reason + f" | holding {state.amps} A", f"hold{state.amps}")
@@ -655,6 +751,100 @@ class Controller:
             return False
         tesla = self.config["tesla"]
         return plant.load_watts - self.config["inverter"]["shed_other_load_watts"] >= 4 * tesla["charge_voltage"] * tesla["phases"]
+
+    # Bonus tier. The shed battery comes first: once it is full and the sun is still up, spare
+    # solar may take the car past its normal limit (to bonus_car_limit), with the battery only
+    # steadying the car and never below the bonus floor. Every new day puts the car's limit back.
+
+    def update_bonus(self, now: float, plant: Plant | None, settings: dict[str, Any]) -> Decision | None:
+        """Arm or end the bonus tier. Returns a limit command to send to the car, if one is due."""
+        state = self.state
+        today = datetime.fromtimestamp(now).date().isoformat()
+        normal, bonus_limit = int(settings["car_limit_normal"]), int(settings["bonus_car_limit"])
+        if state.bonus_day != today:
+            if state.bonus:
+                self._end_bonus(now, "new day", retry=0)
+            elif state.car_limit_sent not in (None, normal):
+                state.car_limit_wanted = normal  # a reset that never got through yesterday
+            state.bonus_day, state.limit_tries = today, 0
+            state.save()
+        enabled = bool(settings.get("bonus_enabled"))
+        if state.bonus:
+            why = ""
+            if not enabled:
+                why = "bonus switched off in Settings"
+            elif plant is not None:
+                soc, floor = plant.battery_soc, settings["bonus_battery_floor_soc"]
+                if soc is not None and soc < floor:
+                    why = f"shed battery {soc:.0f}% is below the bonus floor {floor:g}%"
+                elif not sun_up(plant, self.config, settings, now):
+                    why = "sun is down"
+            if not why and state.car_soc is not None and state.car_soc >= bonus_limit:
+                why = f"car reached {bonus_limit}%"
+            if not why and state.car_note.startswith("disconnected"):
+                why = "car unplugged"
+            if why:
+                self._end_bonus(now, why)
+        elif enabled and now >= state.bonus_retry_after and plant is not None and not state.last_error:
+            why_not = self._bonus_blocker(plant, settings, now)
+            if not why_not:
+                state.bonus_retry_after = now + BONUS_LIMIT_RETRY_SECONDS  # a failed command is not retried sooner
+                state.save()
+                amps = state.amps if state.charging else int(settings["min_amps"])
+                return Decision("limit", amps, 0, f"shed battery {plant.battery_soc:.0f}% is full and the sun is up: "
+                                f"bonus, car {state.car_soc:.0f}% may go to {bonus_limit}%", "bonus", limit=bonus_limit)
+        # A limit change still owed to the car (back to normal after a bonus) goes out when the car
+        # looks reachable, with a long pause after a failure and a daily cap: the Pi holds the limit itself.
+        wanted = state.car_limit_wanted
+        if (wanted is not None and wanted != state.car_limit_sent and state.limit_tries < 6
+                and now - state.last_limit_try >= BONUS_LIMIT_RETRY_SECONDS and not state.last_error
+                and not state.car_note.startswith(("zero offline", "disconnected"))):
+            return Decision("limit", 0, 0, f"car limit back to {wanted}%", "limit_reset", limit=wanted)
+        return None
+
+    def _bonus_blocker(self, plant: Plant, settings: dict[str, Any], now: float) -> str:
+        """Why the bonus may not start right now ('' = it may)."""
+        state = self.state
+        soc = plant.battery_soc
+        if soc is None or soc < settings["bonus_shed_soc"]:
+            return "shed battery not full"
+        if plant.grid_active:
+            return "grid in use"
+        if not sun_up(plant, self.config, settings, now):
+            return "sun is down"
+        if state.car_soc is None or not state.car_note.startswith(("complete", "stopped", "charging")):
+            return "car not known to be plugged in"
+        if state.car_soc >= settings["bonus_car_limit"]:
+            return "car already at the bonus limit"
+        expected = forecast.expected_watts(now)
+        if expected is not None and expected < settings["start_watts"]:
+            return f"forecast {expected:.0f} W is below the start level"  # a trial start would only drain the battery
+        return ""
+
+    def _arm_bonus(self, now: float, limit: int) -> None:
+        state = self.state
+        state.bonus, state.bonus_end_reason = True, ""
+        state.bonus_day = datetime.fromtimestamp(now).date().isoformat()
+        state.car_limit_wanted = state.car_limit_sent = limit
+        if not state.charging:
+            # The car said "complete" at its old limit; with a higher one it will start on its own
+            # or accept our start. Ask it what it is doing on the next loop.
+            state.car_ready, state.last_car_refresh = True, 0.0
+            state.car_note = f"stopped, bonus, {state.car_soc:.0f}% of {limit}%" if state.car_soc is not None else "stopped, bonus"
+        state.save()
+        self.history.clear()
+        log(f"bonus started: car may charge to {limit}% from spare solar")
+        self.event("bonus", f"bonus started: car may charge to {limit}% from spare solar", action="bonus_start")
+
+    def _end_bonus(self, now: float, why: str, retry: float = BONUS_RETRY_SECONDS) -> None:
+        state = self.state
+        state.bonus, state.bonus_end_reason = False, why
+        state.bonus_retry_after = now + retry
+        state.car_limit_wanted, state.limit_tries, state.last_limit_try = int(self.settings["car_limit_normal"]), 0, 0.0
+        state.save()
+        self.history.clear()
+        log(f"bonus ended: {why}; car limit goes back to {state.car_limit_wanted}%")
+        self.event("bonus", f"bonus ended: {why}; car limit goes back to {state.car_limit_wanted}%", action="bonus_end")
 
     def refresh_car(self, now: float) -> None:
         """Ask the car what it is doing: every 2 min while it should be charging or the
@@ -738,16 +928,29 @@ class Controller:
         if decision.action != "stop" and self.away(now):
             return f"not commanding: {state.away}"
         state.last_command_try = now
+        label = f"limit {decision.limit}%" if decision.action == "limit" else f"{decision.action} {decision.amps} A"
         try:
             result = self.tesla.apply(decision)
         except Exception as exc:
             state.last_error = str(exc)[:300]
-            self.event("command", f"{decision.action} {decision.amps} A FAILED: {state.last_error}",
+            if decision.action == "limit":
+                state.last_limit_try, state.limit_tries = now, state.limit_tries + 1
+                state.save()
+            self.event("command", f"{label} FAILED: {state.last_error}",
                        action=decision.action, amps=decision.amps, reason=decision.reason, ok=False, error=state.last_error)
             return f"COMMAND FAILED: {state.last_error}"
         state.last_error = ""
-        self.event("command", f"{decision.action} {decision.amps} A: {decision.reason}",
+        self.event("command", f"{label}: {decision.reason}",
                    action=decision.action, amps=decision.amps, reason=decision.reason, tag=decision.tag, ok=True, result=result[:200])
+        if decision.action == "limit":
+            state.car_limit_sent = state.car_limit = decision.limit
+            state.last_limit_try, state.limit_tries = now, 0
+            if decision.amps and state.charging:
+                state.amps = decision.amps
+            if decision.tag == "bonus":
+                self._arm_bonus(now, int(decision.limit or 0))
+            state.save()
+            return result
         if decision.action == "start":
             state.charging, state.amps = True, decision.amps
             state.last_start_stop = state.last_amp_change = now
@@ -755,6 +958,8 @@ class Controller:
             state.charging, state.amps = False, 0
             state.last_start_stop = now
         elif decision.action == "set":
+            if decision.amps < state.amps:
+                state.last_amp_down = now
             state.amps, state.last_amp_change = decision.amps, now
         state.save()
         return result
@@ -810,6 +1015,11 @@ class Controller:
             state.save()
         plant, error = self.reader.read()
         self.last_plant = plant
+        limit_change = self.update_bonus(now, plant, settings)
+        if limit_change is not None:
+            result = self.command(limit_change, now)
+            self._report(plant, limit_change, settings, result, "", now)
+            return
         if plant is None and state.charging and now - self.started < float(config["safety"]["max_data_age_seconds"]) + 10:
             # Just started (reboot, update): give the reader a moment before a blind stop.
             decision = Decision("hold", state.amps, 0, "starting up, waiting for the first inverter reading", "starting")
@@ -823,7 +1033,7 @@ class Controller:
             decision.reason += f" ({error})"
         self._report(plant, decision, settings, result, "", now)
 
-    NOTABLE = {"hard", "no_data", "paused", "car"}  # situations worth a history event when they begin or end
+    NOTABLE = {"hard", "no_data", "paused", "car", "limit"}  # situations worth a history event when they begin or end
 
     def event(self, kind: str, detail: str, **data: Any) -> None:
         """A history event with the plant and car numbers of the moment attached."""
@@ -831,7 +1041,8 @@ class Controller:
         data.update(
             pv=round(plant.pv_watts) if plant else None, soc=plant.battery_soc if plant else None,
             load=round(plant.load_watts) if plant and plant.load_watts is not None else None,
-            car_soc=state.car_soc, car_limit=state.car_limit, battery_mode=self.settings.get("battery_mode"),
+            car_soc=state.car_soc, car_limit=state.car_limit,
+            battery_mode="bonus" if state.bonus else self.settings.get("battery_mode"),
         )
         history.event("charger", kind, detail, data)
 
@@ -880,6 +1091,14 @@ class Controller:
                 "car_soc": state.car_soc,
                 "car_limit": state.car_limit,
                 "car_soc_time": state.car_soc_time,
+                "bonus": state.bonus,
+                "bonus_enabled": bool(settings.get("bonus_enabled")),
+                "bonus_end_reason": state.bonus_end_reason,
+                "bonus_retry_after": state.bonus_retry_after,
+                "car_limit_held": car_limit(state, settings),
+                "car_limit_wanted": state.car_limit_wanted,
+                "car_limit_sent": state.car_limit_sent,
+                "battery_watts": None if plant is None or plant.battery_watts is None else round(plant.battery_watts),
             },
         )
 

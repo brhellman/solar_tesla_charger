@@ -62,6 +62,8 @@ LOG_MAX_BYTES = 512 * 1024
 # a failed command is retried after command_retry_seconds anyway.
 CLOUD_TIMEOUT = 25
 BLE_TIMEOUT = 40
+BLE_COMMAND_TIMEOUT = 15  # seconds tesla-control waits for the car's answer to one command
+BLE_WAKE_SECONDS = 60  # how long a limit change waits for a sleeping car to come up
 # Bonus tier: a probe (one more amp) is allowed while the shed battery is being drained by
 # less than this, and not within this long of the last step down.
 BONUS_PROBE_DRAIN_WATTS = 30
@@ -421,10 +423,26 @@ class Tesla:
         ble = self.api.get("ble", {})
         if not ble.get("key_file") or self.vin.startswith("YOUR"):
             raise RuntimeError("Set tesla_api.ble.key_file and tesla.vin in config.json")
-        argv = [ble.get("command", "tesla-control"), "-ble", "-vin", self.vin, "-key-file", ble["key_file"], *args]
+        # tesla-control gives the car 5 s to answer by default; a car that just woke needs longer.
+        argv = [ble.get("command", "tesla-control"), "-ble", "-vin", self.vin, "-key-file", ble["key_file"],
+                "-command-timeout", f"{BLE_COMMAND_TIMEOUT}s", *args]
         if ble.get("ssh_host"):
             argv = ["ssh", *ssh_options(), ssh_target(ble["ssh_host"]), shlex.join(argv)]
         return argv
+
+    def _ble_wake(self) -> None:
+        """Wake the car and wait until it answers a state query (it takes 10-30 s after the wake)."""
+        proc = subprocess.run(self._ble_argv("wake"), capture_output=True, text=True, timeout=BLE_TIMEOUT)
+        if proc.returncode != 0:
+            raise RuntimeError(f"tesla-control wake: {(proc.stderr or proc.stdout).strip()[-200:]}")
+        deadline = time.time() + BLE_WAKE_SECONDS
+        while True:
+            proc = subprocess.run(self._ble_argv("state", "charge"), capture_output=True, text=True, timeout=BLE_TIMEOUT)
+            if proc.returncode == 0:
+                return
+            if time.time() >= deadline:
+                raise RuntimeError(f"car did not wake within {BLE_WAKE_SECONDS} s: {(proc.stderr or proc.stdout).strip()[-150:]}")
+            time.sleep(5)
 
     def _ble(self, decision: Decision) -> str:
         ble = self.api.get("ble", {})
@@ -432,11 +450,13 @@ class Tesla:
             "start": [["charging-set-amps", str(decision.amps)], ["charging-start"]],
             "set": [["charging-set-amps", str(decision.amps)]],
             "stop": [["charging-stop"]],
-            # A limit change usually finds the car asleep at "complete", so wake it first. Amps go
-            # in before the limit: a car whose limit rises above its charge starts by itself.
-            "limit": [["wake"], *([["charging-set-amps", str(decision.amps)]] if decision.amps else []),
+            # A limit change usually finds the car asleep at "complete": it is woken first, below. Amps
+            # go in before the limit: a car whose limit rises above its charge starts by itself.
+            "limit": [*([["charging-set-amps", str(decision.amps)]] if decision.amps else []),
                       ["charging-set-limit", str(decision.limit)]],
         }[decision.action]
+        if decision.action == "limit":
+            self._ble_wake()
         for step in steps:
             proc = subprocess.run(self._ble_argv(*step), capture_output=True, text=True, timeout=BLE_TIMEOUT)
             if proc.returncode != 0:

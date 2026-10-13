@@ -85,3 +85,20 @@ Log in, then:
 - Hard off: `sudo systemctl stop solar-tesla`. It stops the car first if the Pi started the session.
 - First boot never came up: put the card back in your computer and read `solar-install.log` on the boot partition.
 - To update the code later, either way works: copy the folder over SSH and run `bash install.sh`, or put the card in your computer, run `prepare_card.sh` again, and boot. The Pi sees that the card changed and re-installs, keeping config, passwords, settings and history.
+
+## A fixed IP address
+
+mDNS (`shed-pi.local`) depends on multicast reaching every device. Some Wi-Fi setups with several access points deliver it only between clients of the same access point, so a phone may fail to find `shed-pi.local` while a laptop succeeds. A fixed address sidesteps that: bookmark `https://<ip>:8443` (the certificate covers the Pi's addresses) or add a host override in the router's DNS for `shed-pi.<your DHCP domain>`, which the certificate covers too.
+
+To pin the address without touching the cloud-init network files, add a second Wi-Fi profile with a higher priority and leave the DHCP one as a fallback. On the Pi (`sudo nmcli` is allowed by the installed sudoers rule):
+
+```
+PSK=$(sudo nmcli -s -g 802-11-wireless-security.psk connection show netplan-wlan0-<SSID>)
+sudo nmcli connection add type wifi con-name wifi-static ifname wlan0 ssid <SSID> \
+  wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PSK" \
+  ipv4.method manual ipv4.addresses 192.168.1.60/24 ipv4.gateway 192.168.1.1 ipv4.dns 192.168.1.1 \
+  connection.autoconnect yes connection.autoconnect-priority 10
+sudo nmcli connection up wifi-static
+```
+
+Pick an address outside the router's DHCP pool, or reserve it there. The dashboard re-issues its certificate for the new address on its next start (`sudo systemctl restart sungold-monitor`). `shed-pi.local` keeps working because avahi announces whatever address the Pi has. The same recipe applies to the car Pi.

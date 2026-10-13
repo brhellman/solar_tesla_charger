@@ -60,7 +60,10 @@ def dhcp_domains() -> list[str]:
     for line in text.splitlines():
         parts = line.split()
         if len(parts) >= 2 and parts[0] in ("search", "domain"):
-            out += [d.strip(".") for d in parts[1:] if "." in d and d not in ("local",) and re.fullmatch(r"[A-Za-z0-9.-]+", d)]
+            for d in parts[1:]:
+                d = d.strip(".")
+                if "." in d and d != "local" and re.fullmatch(r"[A-Za-z0-9.-]+", d):
+                    out.append(d)
     return list(dict.fromkeys(out))
 
 

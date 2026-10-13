@@ -495,7 +495,7 @@ def sessions(count: int) -> list[dict[str, Any]]:
                 "car_kwh": round((agg["car_wh"] or 0) / 1000, 2), "car_from_batt_kwh": round((agg["batt_wh"] or 0) / 1000, 2),
                 "pv_kwh": round((agg["pv_wh"] or 0) / 1000, 2), "battery_mode": s["battery_mode"],
                 "soc_start": s["soc_start"], "soc_end": s["soc_end"], "car_soc_start": s["car_soc_start"], "car_soc_end": s["car_soc_end"],
-                "ended": s["ended"], "adopted": s["adopted"], "start": s["start"], "end": s["end"],
+                "ended": s["ended"], "ended_detail": s.get("ended_detail", ""), "adopted": s["adopted"], "start": s["start"], "end": s["end"],
             })
     return list(reversed(done))
 

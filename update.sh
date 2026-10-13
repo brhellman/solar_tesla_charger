@@ -21,5 +21,6 @@ echo "==> copying $(wc -l < "$FILES") files to $TARGET:~/solar_tesla_charger/"
 rsync -a --files-from="$FILES" . "$TARGET:solar_tesla_charger/"
 rm -f "$FILES"
 echo "==> restarting the services (the car keeps charging)"
-ssh "$TARGET" 'cd ~/solar_tesla_charger && touch RESTARTING && sudo -n systemctl restart sungold-monitor solar-tesla 2>/dev/null || sudo systemctl restart sungold-monitor solar-tesla; sleep 3; systemctl is-active sungold-monitor solar-tesla; cat VERSION'
+# The sudoers allowlist permits exactly "systemctl restart <one service>", so one call each.
+ssh "$TARGET" 'cd ~/solar_tesla_charger && touch RESTARTING && for s in sungold-monitor solar-tesla; do sudo -n systemctl restart $s || echo "could not restart $s: run install.sh on the Pi once to add the sudoers rule"; done; sleep 3; systemctl is-active sungold-monitor solar-tesla; cat VERSION'
 echo "==> done. If install.sh itself changed (new packages, sudoers, services), run it once on the Pi: ssh $TARGET 'cd solar_tesla_charger && ./install.sh'"

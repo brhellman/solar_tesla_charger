@@ -64,6 +64,13 @@ for dev in /sys/class/net/wl*; do
   [ -e "$dev" ] && command -v iw >/dev/null && sudo iw dev "$(basename "$dev")" set power_save off 2>/dev/null || true
 done
 
+step "Bonjour: advertise shed-pi.local over IPv4 only (iPhones pick the IPv6 answer first and then stall)"
+if [ -f /etc/avahi/avahi-daemon.conf ]; then
+  sudo sed -i -E 's/^#?\s*use-ipv6=.*/use-ipv6=no/; s/^#?\s*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/; s/^#?\s*publish-a-on-ipv6=.*/publish-a-on-ipv6=no/' /etc/avahi/avahi-daemon.conf
+  grep -q '^publish-aaaa-on-ipv4=' /etc/avahi/avahi-daemon.conf || sudo sed -i 's/^\[publish\]/[publish]\npublish-aaaa-on-ipv4=no/' /etc/avahi/avahi-daemon.conf
+  sudo systemctl restart avahi-daemon 2>/dev/null || true
+fi
+
 step "Hardware watchdog (the Pi reboots itself if the kernel ever locks up)"
 NEED_REBOOT=""
 for boot_cfg in /boot/firmware/config.txt /boot/config.txt; do

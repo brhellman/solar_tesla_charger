@@ -127,7 +127,10 @@ class ControllerState:
     car_limit: int | None = None
     car_soc_time: float = 0.0  # when car_soc was last read from the car
 
-    PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released", "car_soc", "car_limit", "car_soc_time")
+    # car_ready/car_note too: a restart must not forget that the car said "complete"
+    # and start sending commands to a full, sleeping car.
+    PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
+               "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -670,6 +673,7 @@ class Controller:
         state.car_note = charging_state.lower()
         if state.car_soc is not None:
             state.car_note += f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_limit else f", {state.car_soc:.0f}%"
+        state.save()
         if state.charging and charging_state in {"Disconnected", "Complete", "Stopped"}:
             log(f"car says {charging_state}; clearing our charging state")
             self.event("car", f"car says {charging_state}; our session ended without a stop command",

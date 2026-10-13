@@ -217,9 +217,17 @@ def test_bonus_blockers_and_new_day() -> None:
     # Full again later the same day: the bonus simply arms again.
     d = c.update_bonus(NOON + 60, plant(0, 20, soc=100), cfg)
     assert d is not None and d.limit == 80 and d.tag == "bonus", d
-    # A reset that keeps failing is tried a few times a day, then left to the Pi's own limit check.
+    # A reset that keeps failing is tried a few times a day, then left to the Pi's own limit check,
+    # until the car answers a state query again.
     c.state = st = state(bonus_day=st.bonus_day, car_limit_sent=80, car_limit_wanted=70, limit_tries=6)
     assert c.update_bonus(NOON, plant(0, 20, soc=99), cfg) is None
+    c.tesla.snapshot = lambda: {"charging_state": "Disconnected", "amps": 0, "soc": 74, "limit": 80}
+    c.tesla.backend = "tessie"  # any backend that answers; ble would need the Pi at the car
+    c.refresh_car(NOON + 7200)
+    assert st.limit_tries == 0 and st.car_soc == 74
+    st.car_note = "stopped, 74% of 80%"
+    d = c.update_bonus(NOON + 7200, plant(0, 20, soc=99), cfg)
+    assert d is not None and d.tag == "limit_reset" and d.limit == 70, d
 
 
 def test_sun_elevation() -> None:

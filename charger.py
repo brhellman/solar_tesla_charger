@@ -896,6 +896,8 @@ class Controller:
             return
         charging_state = snap["charging_state"] or "?"
         state.car_ready = charging_state not in {"Disconnected", "Complete"}
+        if state.car_limit_wanted is not None and state.car_limit_wanted != state.car_limit_sent:
+            state.limit_tries, state.last_limit_try = 0, 0.0  # the car answers again: send it the limit it is owed
         if snap.get("soc") is not None:
             state.car_soc, state.car_limit, state.car_soc_time = snap["soc"], snap.get("limit"), now
             state.save()

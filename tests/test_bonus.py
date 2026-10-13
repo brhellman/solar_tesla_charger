@@ -158,6 +158,29 @@ def test_bonus_arms_ends_and_resets() -> None:
     assert d is not None and d.limit == 80, d
 
 
+def test_failed_bonus_start_ends_the_bonus() -> None:
+    c = controller()
+    cfg = settings()
+    st = c.state
+    st.bonus_day = datetime.fromtimestamp(NOON).date().isoformat()
+    d = c.update_bonus(NOON, plant(0, 20, soc=100), cfg)
+    c.command(d, NOON)
+    assert st.bonus
+    # The car has gone: the trial start fails. The bonus gives up for the retry window and
+    # the car is asked what it is doing on the next loop; a later arm is not blocked by the error.
+    c.tesla.apply = lambda decision: (_ for _ in ()).throw(RuntimeError("context deadline exceeded"))
+    start = decide(st, plant(0, 20), cfg, NOON + 20)
+    assert start.action == "start"
+    c.command(start, NOON + 20)
+    assert not st.bonus and "did not answer" in st.bonus_end_reason and st.last_car_refresh == 0.0, vars(st)
+    assert st.bonus_retry_after == NOON + 20 + charger.BONUS_RETRY_SECONDS
+    assert c.update_bonus(NOON + 60, plant(0, 20, soc=100), cfg) is None  # inside the window, no new attempt
+    c.tesla.apply = lambda decision: "ok"
+    st.last_command_try = 0
+    later = NOON + 20 + charger.BONUS_RETRY_SECONDS + 1
+    assert c.update_bonus(later, plant(0, 20, soc=100), cfg) is not None  # the old error does not block it
+
+
 def test_bonus_blockers_and_new_day() -> None:
     c = controller()
     cfg = settings()

@@ -805,7 +805,7 @@ class Controller:
                 why = "car unplugged"
             if why:
                 self._end_bonus(now, why)
-        elif enabled and now >= state.bonus_retry_after and plant is not None and not state.last_error:
+        elif enabled and now >= state.bonus_retry_after and plant is not None:
             why_not = self._bonus_blocker(plant, settings, now)
             if not why_not:
                 state.bonus_retry_after = now + BONUS_LIMIT_RETRY_SECONDS  # a failed command is not retried sooner
@@ -817,7 +817,7 @@ class Controller:
         # looks reachable, with a long pause after a failure and a daily cap: the Pi holds the limit itself.
         wanted = state.car_limit_wanted
         if (wanted is not None and wanted != state.car_limit_sent and state.limit_tries < 6
-                and now - state.last_limit_try >= BONUS_LIMIT_RETRY_SECONDS and not state.last_error
+                and now - state.last_limit_try >= BONUS_LIMIT_RETRY_SECONDS
                 and not state.car_note.startswith(("zero offline", "disconnected"))):
             return Decision("limit", 0, 0, f"car limit back to {wanted}%", "limit_reset", limit=wanted)
         return None
@@ -958,6 +958,11 @@ class Controller:
                 state.save()
             self.event("command", f"{label} FAILED: {state.last_error}",
                        action=decision.action, amps=decision.amps, reason=decision.reason, ok=False, error=state.last_error)
+            if state.bonus and decision.action == "start":
+                # A bonus trial start needs no visible sun, so a car that has gone would be
+                # tried every 30 s all afternoon. Give up for a while and ask the car what it is doing.
+                self._end_bonus(now, f"car did not answer the start ({state.last_error[:80]})")
+                state.last_car_refresh = 0.0
             return f"COMMAND FAILED: {state.last_error}"
         state.last_error = ""
         self.event("command", f"{label}: {decision.reason}",
@@ -977,6 +982,8 @@ class Controller:
         elif decision.action == "stop":
             state.charging, state.amps = False, 0
             state.last_start_stop = now
+            if state.bonus:
+                state.last_car_refresh = 0.0  # a stop in the bonus tier usually means the car left or quit: ask it
         elif decision.action == "set":
             if decision.amps < state.amps:
                 state.last_amp_down = now

@@ -44,7 +44,9 @@ echo "$fails" > "$STATE"
 [ $have_nm = 1 ] || exit 0
 
 if [ $hotspot_up = 1 ]; then
-  if [ $((fails % 5)) -eq 0 ]; then
+  if iw dev wlan0 station dump 2>/dev/null | grep -q '^Station'; then
+    logger -t $TAG "hotspot is up and someone is connected to it; not dropping it"
+  elif [ $((fails % 5)) -eq 0 ]; then
     logger -t $TAG "hotspot is up; dropping it to retry the real Wi-Fi"
     nmcli con down "$HOTSPOT" >/dev/null 2>&1
   fi

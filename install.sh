@@ -34,8 +34,13 @@ chmod +x ./*.sh
 step() { printf '\n==> %s\n' "$*"; }
 
 step "System packages"
-sudo apt-get update -qq
-sudo apt-get install -y -qq python3-venv python3-pip curl avahi-daemon openssl >/dev/null
+PKGS="python3-venv python3-pip curl avahi-daemon openssl"
+if dpkg -s $PKGS >/dev/null 2>&1; then
+  echo "already installed"   # no internet needed to re-run the installer after an update
+else
+  sudo apt-get update -qq
+  sudo apt-get install -y -qq $PKGS >/dev/null
+fi
 sudo systemctl enable -q --now ssh 2>/dev/null || true   # headless: never lose SSH
 
 step "Permissions: inverter USB port, system journal, network"

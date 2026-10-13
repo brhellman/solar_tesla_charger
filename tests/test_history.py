@@ -70,13 +70,15 @@ def test_events_and_sessions() -> None:
     history.event("charger", "command", "start 6 A", {"action": "start", "amps": 6, "ok": True, **base})
     history.event("charger", "command", "start 9 A FAILED", {"action": "start", "amps": 9, "ok": False, **base})
     history.event("charger", "command", "set 8 A", {"action": "set", "amps": 8, "ok": True, **base})
-    history.event("charger", "command", "stop", {"action": "stop", "amps": 0, "ok": True, "reason": "below keep threshold", **base, "car_soc": 58})
+    history.event("charger", "command", "stop", {"action": "stop", "amps": 0, "ok": True, "tag": "stop", "reason": "pv 100 | below keep threshold", **base, "car_soc": 58})
     history.event("charger", "car", "taking over", {"action": "adopt", "amps": 5, **base})
     history.event("dashboard", "settings", "settings changed", history.diff({"a": 1, "b": 2}, {"a": 1, "b": 3}))
     sess = history.sessions(0)
     assert len(sess) == 2, sess
     assert sess[0]["adopted"] and sess[0]["ended"] == "" and sess[0]["end"] is None
-    assert sess[1]["amps_max"] == 8 and sess[1]["ended"] == "below keep threshold" and sess[1]["car_soc_end"] == 58
+    assert sess[1]["amps_max"] == 8 and sess[1]["ended"] == history.ENDED_LABELS["stop"] and sess[1]["car_soc_end"] == 58
+    assert sess[1]["ended_detail"] == "pv 100 | below keep threshold"
+    assert history.today_summary()["today"] is None or "pv_kwh" in history.today_summary()["today"]
     evs = history.events(0)
     assert evs[0]["kind"] == "settings" and evs[0]["data"] == {"b": [2, 3]}
     assert history.describe_diff({"b": [2, 3]}) == "b: 2 -> 3"

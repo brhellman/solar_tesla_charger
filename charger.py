@@ -36,10 +36,13 @@ from typing import Any, Callable
 
 import history
 from common import (
+    CHECK_CAR_PATH,
     CONTROLLER_STATE_PATH,
     HERE,
     LOG_PATH,
     PAUSE_PATH,
+    RESTART_MARK_PATH,
+    pause_until,
     REPORT_PATH,
     RUN_DIR,
     STATUS_PATH,
@@ -419,6 +422,8 @@ class Tesla:
         return {
             "charging_state": charge.get("charging_state"),
             "amps": charge.get("charge_current_request") or charge.get("charger_actual_current") or 0,
+            "soc": charge.get("battery_level"),
+            "limit": charge.get("charge_limit_soc"),
             "latitude": drive.get("latitude"),
             "longitude": drive.get("longitude"),
         }
@@ -612,6 +617,8 @@ class Controller:
         self.last_plant: Plant | None = None
         self.last_tag = ""
         self.last_log = 0.0
+        self.tag_since = time.time()  # when the current situation began, for "since HH:MM" on the dashboard
+        self.started = time.time()
         self.settings: dict[str, Any] = load_settings(config)
 
     @staticmethod
@@ -634,6 +641,13 @@ class Controller:
             self.event("car", f"pi zero link: {note}", action="zero")
         state.car_note = note
 
+    def _start_worthy(self) -> bool:
+        plant, inverter = self.last_plant, self.config["inverter"]
+        if plant is None:
+            return False
+        other = inverter["shed_other_load_watts"] if plant.load_watts is None else plant.load_watts
+        return plant.pv_watts - inverter["idle_watts"] - other >= float(self.settings.get("start_watts", 650))
+
     def _car_sized_load(self) -> bool:
         """Is the inverter carrying more than the shed alone would draw? Then the car may be charging."""
         plant = self.last_plant
@@ -650,7 +664,12 @@ class Controller:
         if self.tesla.backend == "ble" and not state.charging and not self._car_sized_load():
             if state.car_note.startswith("complete"):
                 return  # at its limit: no Bluetooth chatter. If it starts again on its own, the load shows it.
-            interval = 1800
+            # Unplugged or stopped: every 30 min, but every 5 min while there is sun to use,
+            # so a car plugged in at noon is not ignored for half an hour.
+            interval = 300 if self._start_worthy() else 1800
+        if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard
+            CHECK_CAR_PATH.unlink(missing_ok=True)
+            interval = 0
         if now - state.last_car_refresh < interval:
             return
         state.last_car_refresh = now
@@ -728,7 +747,7 @@ class Controller:
             return f"COMMAND FAILED: {state.last_error}"
         state.last_error = ""
         self.event("command", f"{decision.action} {decision.amps} A: {decision.reason}",
-                   action=decision.action, amps=decision.amps, reason=decision.reason, ok=True, result=result[:200])
+                   action=decision.action, amps=decision.amps, reason=decision.reason, tag=decision.tag, ok=True, result=result[:200])
         if decision.action == "start":
             state.charging, state.amps = True, decision.amps
             state.last_start_stop = state.last_amp_change = now
@@ -770,7 +789,15 @@ class Controller:
         self.refresh_car(now)
         paused = ""
         if PAUSE_PATH.exists():
-            paused = "DISABLED file is present"
+            until = pause_until()
+            if until and now >= until:
+                PAUSE_PATH.unlink(missing_ok=True)
+                log("pause expired; solar charging resumes")
+                self.event("service", "pause expired, resuming")
+            else:
+                paused = f"paused until {datetime.fromtimestamp(until).strftime('%H:%M')}" if until else "paused until resumed"
+        if paused:
+            pass
         elif state.away:
             paused = self.away(now)  # tessie refreshes above; owner rechecks every 5 min
         if paused:
@@ -783,7 +810,11 @@ class Controller:
             state.save()
         plant, error = self.reader.read()
         self.last_plant = plant
-        decision = decide(plant, state, config, settings, self.history, now)
+        if plant is None and state.charging and now - self.started < float(config["safety"]["max_data_age_seconds"]) + 10:
+            # Just started (reboot, update): give the reader a moment before a blind stop.
+            decision = Decision("hold", state.amps, 0, "starting up, waiting for the first inverter reading", "starting")
+        else:
+            decision = decide(plant, state, config, settings, self.history, now)
         if decision.action == "hold":
             result = ""
         else:
@@ -814,6 +845,8 @@ class Controller:
             log(f"{decision.action:6} {decision.amps:2}A  {pv}  {decision.reason}  {result}".rstrip())
             if decision.tag != self.last_tag and (decision.tag in self.NOTABLE or self.last_tag in self.NOTABLE):
                 self.event("situation", decision.reason, tag=decision.tag, was=self.last_tag, action=decision.action, amps=decision.amps)
+            if decision.tag != self.last_tag:
+                self.tag_since = now
             self.last_tag, self.last_log = decision.tag, now
         write_json_atomic(
             STATUS_PATH,
@@ -822,6 +855,10 @@ class Controller:
                 "time_epoch": now,
                 "paused": bool(paused),
                 "pause_reason": paused,
+                "pause_until": pause_until() if paused else 0,
+                "since": self.tag_since,
+                "start_watts": settings["start_watts"],
+                "keep_watts": settings["keep_watts"],
                 "battery_mode": settings["battery_mode"],
                 "backend": self.tesla.backend,
                 "source": plant.source if plant else "",
@@ -849,6 +886,15 @@ class Controller:
     def shutdown(self) -> None:
         """Service stopping: no controller means no solar session."""
         self.event("service", "charger stopping", charging=self.state.charging)
+        try:
+            planned = time.time() - RESTART_MARK_PATH.stat().st_mtime < 120
+        except OSError:
+            planned = False
+        if planned:
+            RESTART_MARK_PATH.unlink(missing_ok=True)
+            if self.state.charging:
+                log("restart requested from the dashboard or an update: the car keeps charging, the new charger takes over")
+            return
         if self.state.charging and self.tesla.live and not self.state.away:
             log("service stopping; stopping the car")
             log(self.command(Decision("stop", 0, 0, "service stopping", "exit", urgent=True), time.time()))

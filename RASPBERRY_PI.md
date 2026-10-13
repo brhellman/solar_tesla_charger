@@ -45,7 +45,23 @@ It installs everything, starts both services, and ends by printing the dashboard
  Password: amber-00-comet-00
 ```
 
-You won't need SSH again for normal use. To update the code later, copy the folder again and run the same command. Your settings, password and energy history are kept.
+You won't need SSH again for normal use. To update the code later, run `./update.sh` from this folder on your computer (or `./update.sh you@192.168.1.50`): it copies only the code, never your `config.json`, password, settings, history or certificates, and restarts the services without stopping a charging car. Do not `scp -r` the whole folder a second time: that would copy your computer's `config.json` (dry-run backend, no car token) over the Pi's. Only when `install.sh` itself changed, run it once more on the Pi.
+
+## What the screen shows when something is wrong
+
+| You see | It means | What to do |
+|---|---|---|
+| Red banner "No inverter data since …" and the battery pill greyed with "as of …" | The Pi stopped hearing the inverter. The charger stops the car after 30 s of this. | Reseat the USB cable at the inverter and the Pi. Settings › Inverter: port "auto". Pi tab › Restart reader. |
+| Red banner "The charger is not running" | The charger service died or the Pi just booted. | Pi tab › Restart charger. If it keeps dying, Logs tab › journal. |
+| Red banner "The Pi at the car is unreachable" | The shed Pi cannot SSH to the Pi next to the car. The car cannot be started or stopped. | Power-cycle the car Pi; check it is on the same Wi-Fi (Settings › Car connection › Test connection). |
+| Headline "Holding off: inverter is using the grid" | The inverter switched to grid pass-through (battery low, overload, or the inverter's own setting). The car is kept off. | Check the inverter's output-source setting (SBU) and battery; nothing to do on the Pi. |
+| Gold banner "Solar charging is paused until …" | You pressed Pause. | Resume on the Live tab, or wait for the expiry. |
+| Wi-Fi "shed-pi" appears on your phone | The Pi lost your Wi-Fi for 8 minutes and started its own hotspot. | Join it (password on the Pi tab, or in `hotspot.txt`), open http://10.42.0.1:8080, Pi tab › join your Wi-Fi. |
+| Car cell "unplugged" / "full" | What the car last told the Pi. | Plug in / raise the limit in the Tesla app; press "check" to ask the car again. |
+
+## Backup and a new card
+
+Pi tab › "Download backup" saves one zip with `config.json` (car token, VIN), `auth.json` (password), `settings.json`, `hotspot.txt`, the certificate authority in `certs/` and a fresh copy of `history.db`. Keep it on your computer. On a new card, unzip it into the app folder before the first boot (the files go next to `config.json`) and the Pi comes back with the same password, settings, history and certificate, so phones keep trusting it.
 
 The first run also prepares the Pi for life in a shed, so you don't have to:
 

@@ -34,7 +34,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,9 +43,13 @@ from typing import Any
 import history
 import pi
 import tls
+import io
+import zipfile
+
 from common import (
     AUTH_PATH,
     BATTERY_MODES,
+    CHECK_CAR_PATH,
     CONFIG_PATH,
     SESSION_DAYS,
     INVERTER_STATE_PATH,
@@ -612,6 +616,17 @@ HTML = """<!doctype html>
   .value { font-size: 1.35rem; margin-top: 0.3rem; font-weight: 600; }
   .ok { color: var(--green-bright); } .bad { color: var(--red); }
   .reason { margin-top: 0.75rem; font-size: 0.85rem; color: var(--muted); word-break: break-word; }
+  .banner { max-width: var(--wrap); margin: 0.7rem auto 0; padding: 0.6rem 1rem; border-radius: 12px; font-size: 0.9rem; line-height: 1.45;
+    background: rgba(255,141,141,0.12); border: 1px solid rgba(255,141,141,0.55); color: #fff; }
+  .banner.warn { background: rgba(212,160,23,0.12); border-color: rgba(212,160,23,0.6); }
+  .banner a { color: var(--gold-soft); }
+  .headline { font-size: 1.1rem; font-weight: 600; margin-top: 0.3rem; }
+  .headline small { font-weight: 400; color: var(--muted); font-size: 0.85rem; }
+  .btn.tiny { padding: 0.15rem 0.6rem; font-size: 0.75rem; margin-left: 0.5rem; vertical-align: middle; }
+  select.inline { width: auto; display: inline-block; padding: 0.45rem 0.6rem; font-size: 0.85rem; margin-right: 0.4rem; }
+  details.group { margin-top: 0.6rem; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 0.4rem; }
+  details.group summary { cursor: pointer; font-size: 0.8rem; color: var(--gold-soft); letter-spacing: 0.06em; text-transform: uppercase; padding: 0.4rem 0; }
+  @media (max-width: 699px) { .banner { margin: 0.6rem 1rem 0; } }
   pre { white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; background: rgba(0,0,0,0.25);
         border-radius: 12px; padding: 0.8rem; max-height: 60vh; overflow: auto; margin: 0; }
   table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
@@ -708,6 +723,7 @@ HTML = """<!doctype html>
   <button id="b-logs" onclick="show('logs')">Logs</button>
   <button id="b-pi" onclick="show('pi')">Pi</button>
 </nav>
+<div id="banner" class="banner" hidden></div>
 <main>
   <section id="live" class="view on">
     <div class="panel flow" style="margin-bottom:0.75rem" aria-label="Where the power is going right now">
@@ -810,14 +826,20 @@ HTML = """<!doctype html>
       <div class="panel blue"><div class="k">Load</div><div class="value" id="load">&mdash;</div></div>
       <div class="panel"><div class="k">Grid</div><div class="value" id="grid">&mdash;</div></div>
       <div class="panel"><div class="k">Inverter</div><div class="value" id="mode">&mdash;</div></div>
-      <div class="panel"><div class="k">Car</div><div class="value" id="car">&mdash;</div></div>
+      <div class="panel"><div class="k">Car <button class="btn ghost tiny" type="button" onclick="checkCar()" title="Ask the car what it is doing now (Bluetooth; does not wake a sleeping car)">check</button></div><div class="value" id="car">&mdash;</div></div>
     </div>
     <div class="panel" style="margin-top:0.75rem">
-      <div class="row" style="justify-content:space-between; align-items:center">
-        <span><span class="k">Controller</span> &nbsp;<span id="ctl">&mdash;</span></span>
-        <button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button>
+      <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem">
+        <span><span class="k">Charger</span> <span class="hint" id="ctl"></span></span>
+        <span class="nw"><select class="inline" id="pausefor" title="How long to pause"><option value="1">for 1 hour</option><option value="3">for 3 hours</option><option value="tomorrow">until tomorrow 7:00</option><option value="0">until I resume</option></select><button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button></span>
       </div>
-      <div class="reason" id="reason"></div>
+      <div class="headline" id="headline">&hellip;</div>
+      <details><summary class="hint">Decision details</summary><div class="reason" id="reason"></div></details>
+    </div>
+    <div class="panel" style="margin-top:0.75rem" id="todaycard">
+      <div class="k">Today</div>
+      <div class="kv" id="today-kv"><div class="hint">No rows for today yet.</div></div>
+      <div class="hint" id="yday-line" style="margin-top:0.5rem"></div>
     </div>
   </section>
   <section id="stats" class="view">
@@ -840,7 +862,7 @@ HTML = """<!doctype html>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k"><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg> Today, watts through the day</div>
-      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV</span><span><i class="sw" style="background:#4c8dff"></i>Shed load, car included</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span><span><i class="sw" style="background:#fff"></i>Hover or touch for the numbers</span></div>
+      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV</span><span><i class="sw" style="background:#4c8dff"></i>Shed load, car included</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span><span><i class="sw" style="background:#fff; opacity:0.6"></i>Battery % (dashed, 0 to 100 over the chart height)</span><span class="hint">Hover or touch for the numbers</span></div>
       <div id="today" class="chart"></div>
       <div class="hint" id="today-note"></div>
     </div>
@@ -877,7 +899,7 @@ HTML = """<!doctype html>
         <a class="btn ghost" href="/api/history.csv?step=sessions&days=0">All charging sessions</a>
         <a class="btn ghost" href="/api/history.csv?step=events&days=0">All events</a>
       </div>
-      <p class="hint">Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates and are never pruned. Each 5-minute row has PV per inverter input, load, grid, battery in and out, car, voltages, SOC, temperatures, the car's SOC, the battery policy in force and what the charger was doing. On the Pi, <code>python3 history.py --days 30 --events</code> prints the same.</p>
+      <p class="hint">Car energy is estimated from the amps the charger asked for (amps &times; charge voltage), not measured, so it reads a little high while the car tapers off near its limit. Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates and are never pruned. Each 5-minute row has PV per inverter input, load, grid, battery in and out, car, voltages, SOC, temperatures, the car's SOC, the battery policy in force and what the charger was doing. On the Pi, <code>python3 history.py --days 30 --events</code> prints the same.</p>
     </div>
   </section>
   <section id="settings" class="view">
@@ -965,7 +987,8 @@ HTML = """<!doctype html>
     <div class="panel">
       <div class="k">Power and services</div>
       <div class="actions">
-        <button class="btn ghost" type="button" onclick="piAction('restart_charger', 'Restart the charger service?')">Restart charger</button>
+        <button class="btn ghost" type="button" onclick="piAction('restart_charger', 'Restart the charger service? A charging car keeps charging; the new charger takes over within a minute.')">Restart charger</button>
+        <a class="btn ghost" href="/api/backup" title="config, password, settings, hotspot password, the certificate authority and the history, as one zip">Download backup</a>
         <button class="btn ghost" type="button" onclick="piAction('restart_reader', 'Restart the inverter reader and this dashboard?')">Restart inverter reader</button>
         <button class="btn ghost" type="button" onclick="piAction('reboot', 'Reboot the Pi? It stops the car first. The dashboard is back in about a minute.')">Reboot Pi</button>
         <button class="btn ghost danger" type="button" onclick="piAction('poweroff', 'Shut the Pi down? To start it again, unplug its power and plug it back in.')">Shut down Pi</button>
@@ -1058,9 +1081,69 @@ function showSoc(s, st, stale, asOf) {
   $('hdr-soc').className = 'pill' + (stale ? ' stale' : '');
   document.title = title + ' \\u00b7 Shed Solar';
 }
+const hhmm = t => t ? new Date(t * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
+// One sentence for the Charger panel, from the decision tag. The raw reason stays under "details".
+function headline(st, chargerStale) {
+  if (chargerStale) return 'Charger not running';
+  const since = st.since ? ' <small>since ' + hhmm(st.since) + '</small>' : '';
+  const tag = st.tag || '', r = st.reason || '';
+  if (st.paused) return 'Paused' + (st.pause_until ? ' until ' + hhmm(st.pause_until) : ', until you resume');
+  if (tag === 'starting') return 'Starting up, waiting for the first inverter reading';
+  if (tag === 'no_data') return 'No inverter data' + since;
+  if (tag === 'hard') return (st.charging ? 'Stopping: ' : 'Holding off: ') + r.replace(/^(HARD STOP|holding off): /, '') + since;
+  if (tag === 'car') return 'Car ' + carWords(st) + since;
+  if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + since;
+  if (tag === 'cooldown') return (st.charging ? 'Would stop, waiting out the cooldown' : 'Enough sun, waiting out the start/stop cooldown') + since;
+  if (tag === 'stop') return 'Stopping: not enough sun (below ' + Math.round(st.keep_watts || 0) + ' W)';
+  if (st.charging) return 'Charging at ' + st.amps + ' A' + (st.policy_ok === false ? ' <small>sun only, battery policy is blocking</small>' : '') + since;
+  return (st.action || '') + since;
+}
+function carWords(st) {
+  const note = st.car || '';
+  if (note.startsWith('zero offline')) return 'Pi at the car is offline';
+  const pct = st.car_soc != null ? Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit + ' %' : '') : '';
+  if (note.startsWith('complete')) return 'full' + (pct ? ' (' + pct + ')' : '');
+  if (note.startsWith('disconnected')) return 'unplugged' + (pct ? ' (' + pct + ')' : '');
+  if (note.startsWith('stopped')) return 'plugged in, not charging' + (pct ? ' (' + pct + ')' : '');
+  if (note.startsWith('charging')) return 'charging' + (pct ? ' (' + pct + ')' : '');
+  if (note.startsWith('zero ok') || !note) return 'not checked yet';
+  return note;
+}
+function showBanner(s, st, stale, chargerStale) {
+  const lines = [];
+  if (stale) lines.push('No inverter data since ' + (hhmm(s.time_epoch) || 'boot') + '. Check the USB cable to the inverter and Settings &rsaquo; Inverter port.');
+  if (chargerStale) lines.push('The charger is not running' + (st.time_epoch ? ' (last seen ' + hhmm(st.time_epoch) + ')' : '') + '. Pi tab &rsaquo; Restart charger.');
+  if (!chargerStale && (st.car || '').startsWith('zero offline')) lines.push('The Pi at the car is unreachable: ' + esc(st.car.replace('zero offline: ', '')) + '. The car cannot be commanded.');
+  if (!chargerStale && st.paused) lines.push('Solar charging is paused ' + (st.pause_until ? 'until ' + hhmm(st.pause_until) : 'until you resume it') + '. <a href="#" onclick="togglePause(); return false">Resume now</a>');
+  if (!chargerStale && st.last_error) lines.push('Last car command failed: ' + esc(st.last_error));
+  const b = $('banner');
+  b.hidden = !lines.length;
+  b.innerHTML = lines.join('<br>');
+  b.className = 'banner' + (stale || chargerStale || (st.car || '').startsWith('zero offline') ? '' : ' warn');
+}
+async function loadToday() {
+  try {
+    const t = await getJSON('/api/today'), d = t.today, y = t.yesterday;
+    const cell = (k, v) => '<div><div class="k">' + k + '</div><div class="v">' + v + '</div></div>';
+    const line = r => kwh(r.pv_kwh) + ' kWh sun, ' + kwh(r.car_kwh) + ' kWh to the car in ' + r.sessions + (r.sessions === 1 ? ' session' : ' sessions') +
+      (r.grid_kwh > 0.01 ? ', GRID USED ' + kwh(r.grid_kwh) + ' kWh' : ', no grid') + (r.soc_min != null ? ', battery low ' + r.soc_min + ' %' : '');
+    $('today-kv').innerHTML = d ? [
+      cell('Sun', kwh(d.pv_kwh) + ' kWh' + (d.pv_w_max ? ', peak ' + Math.round(d.pv_w_max) + ' W' : '')),
+      cell('To the car', kwh(d.car_kwh) + ' kWh in ' + d.sessions + (d.sessions === 1 ? ' session' : ' sessions') + (d.car_hours ? ', ' + d.car_hours.toFixed(1) + ' h' : '')),
+      cell('From the battery', kwh(d.car_from_batt_kwh) + ' kWh' + (d.soc_min != null ? ', low point ' + d.soc_min + ' %' : '')),
+      cell('Grid', d.grid_kwh > 0.01 ? 'USED ' + kwh(d.grid_kwh) + ' kWh' : 'not used'),
+      cell('Not charging', (d.low_hours || 0).toFixed(1) + ' h daylight without enough sun' + (d.nodata_hours ? ', ' + d.nodata_hours.toFixed(1) + ' h no data' : '') + (d.hard_hours ? ', ' + d.hard_hours.toFixed(1) + ' h hard stop' : '')),
+    ].join('') : '<div class="hint">No rows for today yet.</div>';
+    $('yday-line').textContent = y ? 'Yesterday: ' + line(y) : '';
+  } catch (e) {}
+}
+async function checkCar() {
+  try { const r = await postJSON('/api/car/check', {}); $('car').textContent = 'checking\u2026'; $('reason').textContent = r.result; } catch (e) { alert(e.message); }
+}
 async function tick() {
   try {
     const [s, st] = await Promise.all([getJSON('/api/state'), getJSON('/api/status')]);
+    const chargerStale = !st.time_epoch || Date.now() / 1000 - st.time_epoch > 90;
     const gi = s.grid_import_watts || 0;
     $('pv').innerHTML = (s.pv_watts || 0).toFixed(0) + '<em> W</em>';
     $('batt').innerHTML = (s.battery_volts || 0).toFixed(1) + '<em> V</em>';
@@ -1080,25 +1163,34 @@ async function tick() {
     $('grid').className = 'value ' + (s.grid_active || gi > 50 ? 'bad' : 'ok');
     $('mode').textContent = s.inverter_mode_name || '\\u2014';
     $('mode').className = 'value ' + (s.inverter_mode === 'B' ? 'ok' : 'bad');
-    drawFlow(s, st);
+    drawFlow(stale ? {...s, pv_watts: 0, load_watts: 0, grid_import_watts: 0, battery_charge_amps: 0, battery_discharge_amps: 0} : s, chargerStale ? {...st, charging: false, amps: 0, car_watts: 0} : st);
     const zeroDown = (st.car || '').startsWith('zero offline');
-    $('car').textContent = zeroDown ? 'Car Pi offline' : (st.charging ? st.amps + ' A' + (st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit : '') : '') : 'off');
-    $('car').className = 'value ' + (zeroDown ? 'bad' : (st.charging ? 'ok' : ''));
+    $('car').textContent = chargerStale ? '\\u2014' : (zeroDown ? 'Car Pi offline' : (st.charging ? st.amps + ' A' + (st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit : '') : '') : carWords(st)));
+    $('car').className = 'value ' + (zeroDown ? 'bad' : (st.charging && !chargerStale ? 'ok' : ''));
     paused = !!st.paused;
     $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
-    $('ctl').textContent = paused ? 'paused' : (st.battery_mode || '') + ' \\u00b7 ' + (st.backend || '') + (st.last_error ? ' \\u00b7 command error' : '');
-    $('ctl').className = st.last_error ? 'bad' : '';
+    $('pausefor').style.display = paused ? 'none' : '';
+    $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + ' \\u00b7 ' + (st.backend || '');
+    $('headline').innerHTML = headline(st, chargerStale);
+    $('headline').className = 'headline' + (chargerStale || st.tag === 'hard' || st.tag === 'no_data' || zeroDown ? ' bad' : '');
     $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
+    showBanner(s, st, stale, chargerStale);
     $('stamp').textContent = stale ? 'inverter quiet since ' + ((s.time || '').slice(11, 16) || 'boot') : (s.time || '').slice(11, 19);
-  } catch (e) { $('stamp').textContent = 'offline'; $('hdr-soc').className = 'pill stale'; }
+  } catch (e) { $('stamp').textContent = 'offline'; $('hdr-soc').className = 'pill stale'; $('banner').hidden = false; $('banner').className = 'banner'; $('banner').textContent = 'Cannot reach the Pi. Same Wi-Fi? Is it powered?'; }
 }
 async function togglePause() {
-  if (!paused && !confirm('Pause solar charging? The Pi sends one stop, then leaves the car alone.')) return;
-  await postJSON('/api/pause', {paused: !paused});
+  const hours = $('pausefor').value;
+  if (!paused && !confirm('Pause solar charging ' + $('pausefor').selectedOptions[0].text + '? The Pi sends one stop, then leaves the car alone.')) return;
+  await postJSON('/api/pause', {paused: !paused, hours});
   setTimeout(tick, 500);
 }
 let statDays = 30;
-window.addEventListener('resize', () => { if ($('stats').classList.contains('on')) loadStats(); });
+let lastWidth = window.innerWidth, resizeTimer = null;
+window.addEventListener('resize', () => {  // iPhone Safari fires resize while scrolling (toolbar); only redraw for a real width change
+  if (window.innerWidth === lastWidth) return;
+  lastWidth = window.innerWidth; clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if ($('stats').classList.contains('on')) loadStats(); }, 250);
+});
 try { statDays = parseInt(localStorage.getItem('statDays') || '30'); } catch (e) {}
 for (const b of document.querySelectorAll('#ranges button')) b.onclick = () => { statDays = parseInt(b.dataset.days); try { localStorage.setItem('statDays', statDays); } catch (e) {} loadStats(); };
 const kwh = v => (v || 0).toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2);
@@ -1189,7 +1281,9 @@ function dayChart(points) {
   for (let h = 0; h <= 24; h += (W < 600 ? 6 : 3)) { const xx = L + (W - L - 8) * h / 24; out += '<text x="' + xx + '" y="' + (H - 6) + '" text-anchor="middle">' + h + ':00</text>'; }
   const line = (k, color, width) => '<polyline fill="none" stroke="' + color + '" stroke-width="' + width + '" points="' + points.map(p => x(p.t).toFixed(1) + ',' + y(p[k] || 0).toFixed(1)).join(' ') + '"/>';
   const area = '<polygon fill="rgba(212,160,23,0.25)" points="' + x(points[0].t).toFixed(1) + ',' + y(0) + ' ' + points.map(p => x(p.t).toFixed(1) + ',' + y(p.pv_w).toFixed(1)).join(' ') + ' ' + x(points[points.length - 1].t).toFixed(1) + ',' + y(0) + '"/>';
-  const marker = '<g id="marker" opacity="0"><line y1="' + T + '" y2="' + (H - B) + '" stroke="rgba(255,255,255,0.5)" stroke-dasharray="3 3"/>' +
+  const socLine = '<polyline fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="1.2" stroke-dasharray="4 3" points="' +
+    points.filter(p => p.soc != null).map(p => x(p.t).toFixed(1) + ',' + (T + (H - T - B) * (1 - p.soc / 100)).toFixed(1)).join(' ') + '"/>';
+  const marker = socLine + '<g id="marker" opacity="0"><line y1="' + T + '" y2="' + (H - B) + '" stroke="rgba(255,255,255,0.5)" stroke-dasharray="3 3"/>' +
     ['#d4a017', '#4c8dff', '#3ecf7a'].map(c => '<circle r="4" fill="' + c + '" stroke="#0b1424" stroke-width="1.5"/>').join('') + '</g>';
   return out + area + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + marker + '</svg>';
 }
@@ -1233,7 +1327,7 @@ async function loadStats() {
   $('sessions').querySelector('tbody').innerHTML = sess.map(s =>
     '<tr><td class="nw">' + esc(s.time.replace('T', ' ')) + (s.adopted ? ' <span class="hint">(started by the car)</span>' : '') + '</td><td class="r">' + s.hours.toFixed(2) +
     '</td><td class="r">' + s.amps_max + '</td><td class="r"><b>' + kwh(s.car_kwh) + '</b></td><td class="r wide">' + kwh(s.car_from_batt_kwh) +
-    '</td><td class="wide">' + esc(s.battery_mode || '') + '</td><td class="r wide">' + carPct(s) + '</td><td>' + esc(s.ended || 'still charging') + '</td></tr>'
+    '</td><td class="wide">' + esc(s.battery_mode || '') + '</td><td class="r wide">' + carPct(s) + '</td><td title="' + esc(s.ended_detail || '') + '">' + esc(s.ended || 'still charging') + '</td></tr>'
   ).join('') || '<tr><td colspan="8">No sessions in this range.</td></tr>';
   const evs = h.events || [];
   $('ev-title').textContent = 'Events, ' + label + (evs.length >= 80 ? ' (latest 80; download the CSV for all)' : '');
@@ -1262,7 +1356,7 @@ async function loadSettings() {
   let html = '', group = '';
   for (const f of schema.system) {
     if (f.group !== group) {
-      html += (group ? '</div>' : '') + '<h3>' + esc(f.group) + '</h3>';
+      html += (group ? '</div></details>' : '') + '<details class="group"><summary>' + esc(f.group) + '</summary>';
       if (f.group === 'Safety limits') html += '<p class="hint">These protect the battery and the no-grid rule. Change them only with a reason.</p>';
       html += '<div class="fields">';
       group = f.group;
@@ -1283,7 +1377,7 @@ async function loadSettings() {
         (num ? ' step="any" min="' + f.min + '" max="' + f.max + '"' : ' spellcheck="false"') + ' value="' + esc(f.value) + '"></label>';
     }
   }
-  $('sysfields').innerHTML = html + (group ? '</div>' : '');
+  $('sysfields').innerHTML = html + (group ? '</div></details>' : '');
 }
 async function saveSystem(ev) {
   ev.preventDefault();
@@ -1336,21 +1430,24 @@ async function loadPi() {
   const wifi = w.hotspot ? 'FALLBACK HOTSPOT shed-pi' : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
   const cpu = p.cpu_temp != null ? fahr(p.cpu_temp) + ' \\u00b0F' : 'n/a';
   const rows = [
-    ['Hostname', p.hostname + '.local'], ['Addresses', (p.addresses || []).join(', ') || 'none'],
+    ['Hostname', p.hostname + '.local'], ['Software', p.version || 'unknown'], ['Addresses', (p.addresses || []).join(', ') || 'none'],
     ['Secure address', p.https_port ? 'https://' + p.hostname + '.local:' + p.https_port + ' (certificate setup: /setup)' : 'off (openssl missing?); plain http only'],
     ['Wi-Fi', wifi],
     ['Uptime', p.uptime || 'n/a'], ['CPU', cpu + (p.throttle ? ' \\u00b7 ' + p.throttle : '')],
     ['Memory free', p.memory_free_mb != null ? p.memory_free_mb + ' MB' : 'n/a'], ['SD card free', p.disk_free_gb + ' GB'],
     ['Clock', p.time_synced == null ? 'n/a' : (p.time_synced ? 'synced' : 'NOT synced')],
     ['Charger service', p.services.charger], ['Inverter reader service', p.services.reader],
-    ['Car Pi Zero', 'checking\\u2026'],
+    ['Pi at the car', 'checking\\u2026'],
   ];
   const bad = v => /NOT|failed|inactive|HOTSPOT|NOW:|cannot|offline|MISSING/.test(v);
   const cell = ([k, v], i) => '<div id="pirow' + i + '"><div class="k">' + k + '</div><div class="v' + (bad(v) ? ' bad' : '') + '">' + esc(v) + '</div></div>';
   $('pigrid').innerHTML = rows.map(cell).join('');
-  getJSON('/api/zero').then(z => {
-    const text = z.ok ? 'reachable: ' + z.result.split('\\n').slice(1).map(l => l.split(': ')[1]).join(', ') : z.result;
-    $('pirow' + (rows.length - 1)).outerHTML = cell(['Car Pi Zero', text], rows.length - 1);
+  getJSON('/api/status').then(st => {
+    if (st.backend !== 'ble') { $('pirow' + (rows.length - 1)).outerHTML = cell(['Pi at the car', 'not used (backend ' + (st.backend || '?') + ')'], rows.length - 1); return; }
+    return getJSON('/api/zero').then(z => {
+      const text = z.ok ? 'reachable: ' + z.result.split('\\n').slice(1).map(l => l.split(': ')[1]).join(', ') : z.result;
+      $('pirow' + (rows.length - 1)).outerHTML = cell(['Pi at the car', text], rows.length - 1);
+    });
   }).catch(() => {});
   $('pinote').textContent = p.sudo_ok ? '' : 'The dashboard cannot restart services or change Wi-Fi on this machine (no sudo allowlist). Run install.sh again.';
   $('wifinow').textContent = w.hotspot ? 'The Pi is running its fallback hotspot because it could not reach a known network. Join a network below; the hotspot goes away when that works.'
@@ -1396,6 +1493,8 @@ async function piAction(action, question) {
   } catch (e) { $('actmsg').textContent = e.message; $('actmsg').className = 'reason bad'; }
 }
 tick(); setInterval(tick, 5000);
+loadToday(); setInterval(loadToday, 60000);
+setInterval(() => { if ($('logs').classList.contains('on')) loadLogs(); }, 10000);
 </script>
 """
 
@@ -1659,6 +1758,24 @@ class Handler(BaseHTTPRequestHandler):
             self._json(status)
         elif path == "/api/log":
             self._json({"lines": tail_lines(LOG_PATH, 120)})
+        elif path == "/api/today":
+            self._json(history.today_summary())
+        elif path == "/api/backup":
+            # Everything a new card needs to be this Pi again: config (car token, VIN), password,
+            # settings, hotspot password, the certificate authority the phones trust, and the history.
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                for p in (CONFIG_PATH, AUTH_PATH, SETTINGS_PATH, pi.HOTSPOT_PATH, tls.CA_KEY, tls.CA_CRT, tls.CA_DER):
+                    if p.exists():
+                        z.write(p, p.relative_to(p.parent.parent) if p.parent != CONFIG_PATH.parent else p.name)
+                snap = CONFIG_PATH.parent / "history.backup.tmp"
+                try:
+                    history.fresh_copy(snap)
+                    z.write(snap, "history.db")
+                finally:
+                    snap.unlink(missing_ok=True)
+            name = f"shed-solar-backup-{datetime.now().date()}.zip"
+            self._send(buf.getvalue(), "application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
         elif path == "/api/history":
             config = load_config()
             sun = float(load_settings(config)["sun_min_watts"])
@@ -1774,12 +1891,23 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/pause":
                 was = PAUSE_PATH.exists()
                 if body.get("paused"):
-                    PAUSE_PATH.write_text("Paused from the dashboard.\n", encoding="utf-8")
+                    hours = body.get("hours")
+                    if hours == "tomorrow":
+                        tomorrow = datetime.now().replace(hour=7, minute=0, second=0, microsecond=0) + timedelta(days=1)
+                        until = tomorrow.timestamp()
+                    else:
+                        until = time.time() + 3600 * float(hours) if hours and float(hours) > 0 else 0.0
+                    label = f"until {datetime.fromtimestamp(until).strftime('%a %H:%M')}" if until else "until resumed"
+                    PAUSE_PATH.write_text(f"Paused from the dashboard {label}.\nuntil={until:.0f}\n", encoding="utf-8")
+                    history.event("dashboard", "service", f"paused from the dashboard {label}")
                 else:
                     PAUSE_PATH.unlink(missing_ok=True)
-                if was != PAUSE_PATH.exists():
-                    history.event("dashboard", "service", "paused from the dashboard" if not was else "resumed from the dashboard")
+                    if was:
+                        history.event("dashboard", "service", "resumed from the dashboard")
                 self._json({"paused": PAUSE_PATH.exists()})
+            elif path == "/api/car/check":
+                CHECK_CAR_PATH.touch()
+                self._json({"result": "asked the charger to check the car; the Car cell updates within about 30 s"})
             elif path == "/api/pi/action":
                 self._json({"result": pi.run_action(str(body.get("action", "")))})
             elif path == "/api/wifi":

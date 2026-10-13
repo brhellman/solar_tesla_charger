@@ -49,6 +49,20 @@ CONFIG_PATH = HERE / "config.json"  # holds the car token and VIN once set; kept
 CONFIG_EXAMPLE_PATH = HERE / "config.example.json"
 SETTINGS_PATH = HERE / "settings.json"
 PAUSE_PATH = HERE / "DISABLED"
+RESTART_MARK_PATH = HERE / "RESTARTING"  # dashboard/update.sh: "the charger comes right back, leave the car charging"
+CHECK_CAR_PATH = HERE / "CHECK_CAR"  # dashboard: "ask the car what it is doing on the next loop"
+VERSION_PATH = HERE / "VERSION"  # written by update.sh / prepare_card.sh from git
+
+
+def pause_until() -> float:
+    """Expiry (epoch) written into the DISABLED file by the dashboard; 0 = until resumed by hand."""
+    try:
+        for line in PAUSE_PATH.read_text(encoding="utf-8").splitlines():
+            if line.startswith("until="):
+                return float(line[6:])
+    except (OSError, ValueError):
+        pass
+    return 0.0
 ENERGY_PATH = HERE / "energy_log.jsonl"
 CONTROLLER_STATE_PATH = HERE / "controller_state.json"
 REPORT_PATH = HERE / "weekly_report.txt"

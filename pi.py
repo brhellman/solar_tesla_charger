@@ -16,9 +16,10 @@ import socket
 import subprocess
 import threading
 import time
+from datetime import datetime
 from typing import Any
 
-from common import HERE, ssh_options, ssh_target
+from common import HERE, RESTART_MARK_PATH, VERSION_PATH, ssh_options, ssh_target
 
 HOTSPOT_SSID = "shed-pi"
 HOTSPOT_CONNECTION = "shed-hotspot"
@@ -139,10 +140,24 @@ def time_synced() -> bool | None:
     return {"yes": True, "no": False}.get(raw)
 
 
+def version() -> str:
+    """What is installed: the VERSION file from update.sh/prepare_card.sh, else the newest code file's date."""
+    try:
+        return VERSION_PATH.read_text(encoding="utf-8").strip()[:80]
+    except OSError:
+        pass
+    try:
+        newest = max(p.stat().st_mtime for p in HERE.glob("*.py"))
+        return "files dated " + datetime.fromtimestamp(newest).strftime("%Y-%m-%d %H:%M")
+    except (OSError, ValueError):
+        return "unknown"
+
+
 def status() -> dict[str, Any]:
     hotspot_password = _read(str(HOTSPOT_PATH))
     return {
         "hostname": socket.gethostname(),
+        "version": version(),
         "addresses": addresses(),
         "wifi": wifi_status(),
         "uptime": uptime(),
@@ -169,6 +184,8 @@ def run_action(name: str) -> str:
         # We are the reader. Answer first, then let systemd restart us.
         threading.Timer(0.7, lambda: _sudo(argv)).start()
         return "restarting the inverter reader and dashboard; reload in a few seconds"
+    if name == "restart_charger":
+        RESTART_MARK_PATH.touch()  # the charger sees this and leaves the car charging; the new one takes over
     proc = _sudo(argv, timeout=30)
     if proc.returncode != 0:
         raise ValueError((proc.stderr or proc.stdout).strip()[-300:] or f"{name} failed")

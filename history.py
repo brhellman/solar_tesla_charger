@@ -91,7 +91,13 @@ WH_KEYS = ("pv1_wh", "pv2_wh", "pv_wh", "load_wh", "grid_wh", "batt_in_wh", "bat
 SECS_KEYS = ("grid_secs", "car_secs", "nodata_secs", "hard_secs", "paused_secs", "car_off_secs", "low_secs", "batt_blocked_secs")
 HOURS_LABELS = {
     "nodata_hours": "no inverter data", "hard_hours": "hard stop (grid or battery floor)", "paused_hours": "paused",
-    "car_off_hours": "car unplugged or full", "low_hours": "not enough sun", "batt_blocked_hours": "battery policy blocking",
+    "car_off_hours": "car unplugged or full", "low_hours": "daylight without enough sun", "batt_blocked_hours": "battery policy blocking",
+}
+# Why a session ended, by the decision tag of the stop command, in plain words.
+ENDED_LABELS = {
+    "stop": "not enough sun (surplus below the keep level)", "hard": "hard stop", "pause": "paused",
+    "exit": "charger service stopped", "no_data": "no inverter data", "cleared": "car finished or was unplugged",
+    "away": "car left the shed", "another start": "another start",
 }
 
 
@@ -224,7 +230,7 @@ class Recorder:
             ("hard_secs", tag == "hard"),
             ("paused_secs", tag == "paused"),
             ("car_off_secs", tag == "car"),
-            ("low_secs", tag == "low"),
+            ("low_secs", tag == "low" and pv > 0),  # daylight only: the night would drown the signal
             ("batt_blocked_secs", fresh and car.get("policy_ok") is False),
         ):
             a[key] = a.get(key, 0.0) + (dt if on else 0.0)
@@ -383,6 +389,33 @@ def today_curve() -> list[dict[str, Any]]:
     return out
 
 
+def today_summary() -> dict[str, Any]:
+    """Today and yesterday in a few numbers, for the Live tab."""
+    rows = {r["day"]: r for r in days(2)}
+    out: dict[str, Any] = {}
+    for label, offset in (("today", 0), ("yesterday", 1)):
+        day = (date.today() - timedelta(days=offset)).isoformat()
+        r = rows.get(day)
+        if not r:
+            out[label] = None
+            continue
+        sess = [s for s in sessions(2) if s["time"].startswith(day)]
+        out[label] = {
+            "day": day, "pv_kwh": r["pv_kwh"], "car_kwh": r["car_kwh"], "car_from_batt_kwh": r["car_from_batt_kwh"],
+            "sessions": len(sess), "car_hours": r["car_hours"], "soc_min": r["soc_min"], "grid_kwh": r["grid_kwh"],
+            "grid_hours": r["grid_hours"], "pv_w_max": r["pv_w_max"], "sun_hours": r["sun_hours"],
+            "low_hours": r["low_hours"], "nodata_hours": r["nodata_hours"], "hard_hours": r["hard_hours"],
+        }
+    return out
+
+
+def fresh_copy(target: Path) -> None:
+    """A consistent copy of the whole database (for the backup download)."""
+    target.unlink(missing_ok=True)
+    with _connect(readonly=True) as conn:
+        conn.execute("VACUUM INTO ?", (str(target),))
+
+
 def last_sample() -> dict[str, Any] | None:
     """The newest 5-minute row, for the dashboard before the inverter answers after a reboot."""
     if not DB_PATH.exists():
@@ -437,7 +470,13 @@ def sessions(count: int) -> list[dict[str, Any]]:
                 open_["amps_max"] = max(open_["amps_max"], int(d.get("amps") or 0))
             elif open_ and action in ("stop", "cleared"):
                 open_["end"] = row["t"]
-                open_["ended"] = d.get("reason") or row["detail"]
+                tag = d.get("tag") or ("cleared" if action == "cleared" else "")
+                reason = d.get("reason") or row["detail"]
+                if tag == "hard":
+                    open_["ended"] = reason.replace("HARD STOP: ", "")
+                else:
+                    open_["ended"] = ENDED_LABELS.get(tag) or reason
+                open_["ended_detail"] = reason
                 open_["car_soc_end"], open_["soc_end"] = d.get("car_soc"), d.get("soc")
                 out.append(open_)
                 open_ = None

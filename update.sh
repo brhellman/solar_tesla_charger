@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Push this folder's code to the Pi over SSH and restart the services, keeping the
+# Pi's own config.json, settings, password, history, certificates and hotspot password.
+# A charging car keeps charging: the charger is told the restart is planned.
+#
+#   ./update.sh                      # to shed-pi.local as the current user
+#   ./update.sh pi@192.168.1.50  # another address or user
+set -euo pipefail
+cd "$(dirname "$0")"
+TARGET=${1:-$USER@shed-pi.local}
+command -v rsync >/dev/null || { echo "rsync is needed on this computer"; exit 1; }
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  git log -1 --format='%h %ci' > VERSION
+else
+  date '+files from %Y-%m-%d %H:%M' > VERSION
+fi
+# Only tracked files, plus VERSION: never the laptop's config.json, auth.json, history or certs.
+FILES=$(mktemp)
+{ git ls-files 2>/dev/null || find . -type f -not -path './.git/*'; echo VERSION; } | grep -vE '^(config\.json|auth\.json|settings\.json|hotspot\.txt|history\.db.*|controller_state\.json|certs/.*|zero/(private|public)\.pem)$' > "$FILES"
+echo "==> copying $(wc -l < "$FILES") files to $TARGET:~/solar_tesla_charger/"
+rsync -a --files-from="$FILES" . "$TARGET:solar_tesla_charger/"
+rm -f "$FILES"
+echo "==> restarting the services (the car keeps charging)"
+ssh "$TARGET" 'cd ~/solar_tesla_charger && touch RESTARTING && sudo -n systemctl restart sungold-monitor solar-tesla 2>/dev/null || sudo systemctl restart sungold-monitor solar-tesla; sleep 3; systemctl is-active sungold-monitor solar-tesla; cat VERSION'
+echo "==> done. If install.sh itself changed (new packages, sudoers, services), run it once on the Pi: ssh $TARGET 'cd solar_tesla_charger && ./install.sh'"

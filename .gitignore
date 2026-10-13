@@ -15,6 +15,9 @@ certs/
 zero/tesla-control
 
 # State written at runtime
+VERSION
+RESTARTING
+CHECK_CAR
 settings.json
 controller_state.json
 DISABLED

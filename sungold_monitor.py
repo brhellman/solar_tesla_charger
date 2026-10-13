@@ -25,6 +25,7 @@ import html
 import json
 import os
 import select
+import re
 import signal
 import socket
 import ssl
@@ -40,11 +41,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import forecast
 import history
 import pi
 import tls
 import io
 import zipfile
+from urllib.parse import parse_qs, urlparse
 
 from common import (
     AUTH_PATH,
@@ -861,8 +864,10 @@ HTML = """<!doctype html>
       <div class="hint" id="chart-note"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
-      <div class="k"><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg> Today, watts through the day</div>
-      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV</span><span><i class="sw" style="background:#4c8dff"></i>Shed load, car included</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span><span><i class="sw" style="background:#fff; opacity:0.6"></i>Battery % (dashed, 0 to 100 over the chart height)</span><span class="hint">Hover or touch for the numbers</span></div>
+      <div class="k row" style="justify-content:space-between; align-items:center"><span><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg> <span id="day-title">Today</span>, watts through the day</span>
+        <span class="nw"><button class="btn ghost tiny" type="button" onclick="stepDay(-1)" title="previous day">&lsaquo;</button><button class="btn ghost tiny" type="button" onclick="stepDay(1)" title="next day">&rsaquo;</button><button class="btn ghost tiny" type="button" onclick="loadDay('')">today</button></span></div>
+      <div class="hint">Tap a bar above to zoom into that day.</div>
+      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV</span><span><i class="sw" style="background:#4c8dff"></i>Shed load, car included</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span><span><i class="sw" style="background:#fff; opacity:0.6"></i>Battery % (dashed, 0 to 100 over the chart height)</span><span><i class="sw" style="background:#d4a017; opacity:0.45"></i>Forecast (dotted)</span><span class="hint">Hover or touch for the numbers</span></div>
       <div id="today" class="chart"></div>
       <div class="hint" id="today-note"></div>
     </div>
@@ -880,7 +885,7 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k" id="tbl-title">Days</div>
       <div style="overflow-x:auto; margin-top:0.5rem"><table id="days"><thead><tr>
-        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Inv &deg;F</th><th class="r wide">No data h</th>
+        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Forecast</th><th class="r wide">Inv &deg;F</th><th class="r wide">No data h</th>
       </tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
@@ -1134,6 +1139,8 @@ async function loadToday() {
       cell('Grid', d.grid_kwh > 0.01 ? 'USED ' + kwh(d.grid_kwh) + ' kWh' : 'not used'),
       cell('Not charging', (d.low_hours || 0).toFixed(1) + ' h daylight without enough sun' + (d.nodata_hours ? ', ' + d.nodata_hours.toFixed(1) + ' h no data' : '') + (d.hard_hours ? ', ' + d.hard_hours.toFixed(1) + ' h hard stop' : '')),
     ].join('') : '<div class="hint">No rows for today yet.</div>';
+    const fc = t.forecast || {};
+    if (fc.today_kwh != null) $('today-kv').insertAdjacentHTML('beforeend', cell('Forecast', 'about ' + kwh(fc.today_kwh) + ' kWh today' + (fc.tomorrow_kwh != null ? ', ' + kwh(fc.tomorrow_kwh) + ' kWh tomorrow' : '')));
     $('yday-line').textContent = y ? 'Yesterday: ' + line(y) : '';
   } catch (e) {}
 }
@@ -1215,6 +1222,7 @@ function barHover(e) {
   if (e.touches) e.preventDefault();
 }
 for (const ev of ['mousemove', 'touchstart', 'touchmove']) $('chart').addEventListener(ev, barHover, {passive: false});
+$('chart').addEventListener('click', e => { const g = e.target.closest('[data-day]'); if (g) loadDay(g.dataset.day); });
 $('chart').addEventListener('mouseleave', hideTip);
 document.addEventListener('touchstart', e => { if (!e.target.closest('.chart')) hideTip(); }, {passive: true});
 function barChart(rows, key, label) {
@@ -1237,7 +1245,7 @@ function barChart(rows, key, label) {
       ['pv', '#d4a017', 'PV total', kwh(r.pv_kwh) + ' kWh'], ['car', '#3ecf7a', 'Car', kwh(car) + ' kWh' + (r.car_from_batt_kwh ? ' (' + kwh(r.car_from_batt_kwh) + ' from battery)' : '')],
     ].map(([k, c, name, v]) => '<span' + (k === which ? ' class="on"' : '') + '>' + sw(c) + name + ': ' + v + '</span>').join('<br>'));
     // Invisible full-height hit area behind the bars so thin bars and empty days still answer.
-    out += '<g><rect x="' + x + '" y="' + T + '" width="' + bw + '" height="' + (H - T - B) + '" fill="transparent" data-tip="' + tipFor('pv') + '"/>' +
+    out += '<g' + (key === 'day' ? ' data-day="' + esc(r.day) + '" style="cursor:pointer"' : '') + '><rect x="' + x + '" y="' + T + '" width="' + bw + '" height="' + (H - T - B) + '" fill="transparent" data-tip="' + tipFor('pv') + '"/>' +
       '<rect x="' + x + '" y="' + y(pv1) + '" width="' + w + '" height="' + (y(0) - y(pv1)) + '" fill="#d4a017" data-tip="' + tipFor('pv1') + '"/>' +
       '<rect x="' + x + '" y="' + y(pv1 + pv2) + '" width="' + w + '" height="' + (y(pv1) - y(pv1 + pv2)) + '" fill="#f0d78c" data-tip="' + tipFor('pv2') + '"/>' +
       '<rect x="' + (x + w * 0.55) + '" y="' + y(car) + '" width="' + (w * 0.45) + '" height="' + (y(0) - y(car)) + '" fill="#3ecf7a" opacity="0.9" data-tip="' + tipFor('car') + '"/></g>';
@@ -1268,14 +1276,17 @@ function dayHover(e) {
 }
 for (const ev of ['mousemove', 'touchstart', 'touchmove']) $('today').addEventListener(ev, dayHover, {passive: false});
 $('today').addEventListener('mouseleave', () => { hideTip(); const m = $('today').querySelector('#marker'); if (m) m.setAttribute('opacity', 0); });
-function dayChart(points) {
-  if (!points.length) { dayGeom = null; return '<p class="hint">No readings yet today.</p>'; }
+function dayChart(points, fc) {
+  fc = fc || [];
+  if (!points.length) { dayGeom = null; return '<p class="hint">No readings for this day.</p>'; }
   const W = Math.max(320, $('today').clientWidth || 980), H = W < 600 ? 170 : 200, L = 38, B = 22, T = 10;
   const d0 = new Date(points[0].t * 1000); d0.setHours(0, 0, 0, 0);
   const x = t => L + (W - L - 8) * ((t * 1000 - d0.getTime()) / 864e5);
-  const top = Math.max(100, ...points.map(p => Math.max(p.pv_w, p.load_w, p.car_w))) * 1.1;
+  const top = Math.max(100, ...points.map(p => Math.max(p.pv_w, p.load_w, p.car_w)), ...fc.map(f => f[1])) * 1.1;
   const y = v => T + (H - T - B) * (1 - v / top);
   dayGeom = {points, W, x, y};
+  const fcLine = fc.length > 1 ? '<polyline fill="none" stroke="#d4a017" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="2 4" points="' +
+    fc.map(f => x(f[0]).toFixed(1) + ',' + y(f[1]).toFixed(1)).join(' ') + '"/>' : '';
   let out = '<svg viewBox="0 0 ' + W + ' ' + H + '">';
   for (let i = 0; i <= 4; i++) { const v = top * i / 4; out += '<line x1="' + L + '" x2="' + W + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,0.08)"/><text x="' + (L - 4) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + Math.round(v) + '</text>'; }
   for (let h = 0; h <= 24; h += (W < 600 ? 6 : 3)) { const xx = L + (W - L - 8) * h / 24; out += '<text x="' + xx + '" y="' + (H - 6) + '" text-anchor="middle">' + h + ':00</text>'; }
@@ -1285,7 +1296,7 @@ function dayChart(points) {
     points.filter(p => p.soc != null).map(p => x(p.t).toFixed(1) + ',' + (T + (H - T - B) * (1 - p.soc / 100)).toFixed(1)).join(' ') + '"/>';
   const marker = socLine + '<g id="marker" opacity="0"><line y1="' + T + '" y2="' + (H - B) + '" stroke="rgba(255,255,255,0.5)" stroke-dasharray="3 3"/>' +
     ['#d4a017', '#4c8dff', '#3ecf7a'].map(c => '<circle r="4" fill="' + c + '" stroke="#0b1424" stroke-width="1.5"/>').join('') + '</g>';
-  return out + area + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + marker + '</svg>';
+  return out + area + fcLine + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + marker + '</svg>';
 }
 async function loadStats() {
   for (const b of document.querySelectorAll('#ranges button')) b.classList.toggle('on', parseInt(b.dataset.days) === statDays);
@@ -1306,8 +1317,10 @@ async function loadStats() {
   const rows = monthly ? h.months : h.days;
   $('chart').innerHTML = barChart(rows, monthly ? 'month' : 'day', v => monthly ? v.slice(2) : v.slice(5));
   $('chart-note').textContent = monthly ? 'One bar per month. Hover or touch a bar for its numbers.' : (rows.length ? 'Hover or touch a bar for its numbers.' : '');
-  $('today').innerHTML = dayChart(h.today);
-  $('today-note').textContent = '';
+  statDayShown = '';
+  $('day-title').textContent = 'Today';
+  $('today').innerHTML = dayChart(h.today, (h.forecast || {}).today_watts || []);
+  $('today-note').textContent = forecastNote(h.forecast, h.days.length ? h.days[h.days.length - 1] : null);
   $('tbl-title').textContent = monthly ? 'Months' : 'Days';
   const n = v => v == null ? '—' : v;
   const hrs = v => (v || 0).toFixed(1);
@@ -1315,8 +1328,8 @@ async function loadStats() {
     '<tr><td class="nw">' + esc(r.day || r.month) + '</td><td class="r wide">' + kwh(r.pv1_kwh) + '</td><td class="r wide">' + kwh(r.pv2_kwh) + '</td><td class="r"><b>' + kwh(r.pv_kwh) +
     '</b></td><td class="r wide">' + Math.round(r.pv_w_max || 0) + '</td><td class="r">' + hrs(r.sun_hours) + '</td><td class="r">' + kwh(r.car_kwh) +
     '</td><td class="r wide">' + kwh(r.car_from_batt_kwh) + '</td><td class="r">' + kwh(r.grid_kwh) + '</td><td class="r">' + n(r.soc_min) + '</td><td class="r wide">' + n(r.batt_v_min) +
-    '</td><td class="r wide">' + n(fahr(r.temp_max)) + '</td><td class="r wide">' + hrs(r.nodata_hours) + '</td></tr>'
-  ).join('') || '<tr><td colspan="13">No days yet.</td></tr>';
+    '</td><td class="r wide">' + (r.forecast_kwh != null ? kwh(r.forecast_kwh) : '\\u2014') + '</td><td class="r wide">' + n(fahr(r.temp_max)) + '</td><td class="r wide">' + hrs(r.nodata_hours) + '</td></tr>'
+  ).join('') || '<tr><td colspan="14">No days yet.</td></tr>';
   const why = Object.entries(h.hours_labels).map(([k, label]) => cell(label, hrs(t[k]) + ' h'));
   why.push(cell('charging', hrs(t.car_hours) + ' h'), cell('hours recorded', hrs(t.hours_recorded) + ' h'));
   if (t.temp_max != null) why.push(cell('inverter hottest module', fahr(t.temp_max) + ' \u00b0F'));
@@ -1334,6 +1347,29 @@ async function loadStats() {
   $('events').querySelector('tbody').innerHTML = evs.map(e =>
     '<tr><td class="nw">' + esc(e.time.replace('T', ' ')) + '</td><td class="wide">' + esc(e.source + ' ' + e.kind) + '</td><td>' + esc(e.detail) + '</td></tr>'
   ).join('') || '<tr><td colspan="3">No events in this range.</td></tr>';
+}
+let statDayShown = '';  // '' = today
+function forecastNote(fc, dayRow) {
+  if (!fc || fc.today_kwh == null) return fc && fc.error ? 'Forecast: ' + fc.error : '';
+  const sofar = dayRow && dayRow.day === new Date().toISOString().slice(0, 10) ? kwh(dayRow.pv_kwh) + ' kWh so far, ' : '';
+  return 'Forecast (forecast.solar): ' + sofar + 'about ' + kwh(fc.today_kwh) + ' kWh today' + (fc.tomorrow_kwh != null ? ', about ' + kwh(fc.tomorrow_kwh) + ' kWh tomorrow' : '') + '.';
+}
+async function loadDay(day) {
+  if (!day) { const h = await getJSON('/api/history?days=1'); statDayShown = ''; $('day-title').textContent = 'Today'; $('today').innerHTML = dayChart(h.today, (h.forecast || {}).today_watts || []); $('today-note').textContent = forecastNote(h.forecast, h.days[h.days.length - 1] || null); return; }
+  const d = await getJSON('/api/day?day=' + day);
+  statDayShown = day;
+  $('day-title').textContent = day === new Date().toISOString().slice(0, 10) ? 'Today' : new Date(day + 'T12:00:00').toLocaleDateString([], {weekday: 'short', month: 'short', day: 'numeric'});
+  $('today').innerHTML = dayChart(d.points, d.forecast_watts || []);
+  const pv = d.points.reduce((a, p) => a + (p.pv_w || 0) / 12, 0) / 1000, car = d.points.reduce((a, p) => a + (p.car_w || 0) / 12, 0) / 1000;
+  $('today-note').textContent = d.points.length ? kwh(pv) + ' kWh sun, ' + kwh(car) + ' kWh to the car' + (d.forecast_kwh != null ? ', forecast was ' + kwh(d.forecast_kwh) + ' kWh' : '') + '.' : '';
+  $('today').scrollIntoView({behavior: 'smooth', block: 'nearest'});
+}
+function stepDay(n) {
+  const base = statDayShown || new Date().toISOString().slice(0, 10);
+  const d = new Date(base + 'T12:00:00'); d.setDate(d.getDate() + n);
+  const day = d.toISOString().slice(0, 10), today = new Date().toISOString().slice(0, 10);
+  if (day > today) return;
+  loadDay(day === today ? '' : day);
 }
 let schema = null;
 async function loadSettings() {
@@ -1659,6 +1695,11 @@ def settings_payload() -> dict[str, Any]:
     }
 
 
+def _query_str(path: str, key: str, default: str) -> str:
+    query = parse_qs(urlparse(path).query)
+    return (query.get(key) or [default])[0][:40]
+
+
 def _query_int(path: str, key: str, default: int, low: int, high: int) -> int:
     for part in path.partition("?")[2].split("&"):
         k, _, v = part.partition("=")
@@ -1759,7 +1800,18 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/log":
             self._json({"lines": tail_lines(LOG_PATH, 120)})
         elif path == "/api/today":
-            self._json(history.today_summary())
+            self._json({**history.today_summary(), "forecast": forecast.summary()})
+        elif path == "/api/day":
+            day = _query_str(self.path, "day", date.today().isoformat())
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+                self._json({"error": "day must be YYYY-MM-DD"}, 400)
+            else:
+                first, last = history.day_bounds()
+                fc = forecast.summary() if day == date.today().isoformat() else {}
+                stored = history.forecast_for(day)
+                self._json({"day": day, "points": history.day_curve(day), "first": first, "last": last,
+                            "forecast_watts": fc.get("today_watts") or stored.get("watts") or [],
+                            "forecast_kwh": fc.get("today_kwh") if fc else stored.get("kwh_ahead")})
         elif path == "/api/backup":
             # Everything a new card needs to be this Pi again: config (car token, VIN), password,
             # settings, hotspot password, the certificate authority the phones trust, and the history.
@@ -1776,14 +1828,14 @@ class Handler(BaseHTTPRequestHandler):
                     snap.unlink(missing_ok=True)
             name = f"shed-solar-backup-{datetime.now().date()}.zip"
             self._send(buf.getvalue(), "application/zip", headers={"Content-Disposition": f'attachment; filename="{name}"'})
-        elif path == "/api/history":
+        elif path == "/api/history":  # Stats: days, totals, sessions, events, today's curve + forecast
             config = load_config()
             sun = float(load_settings(config)["sun_min_watts"])
             count = _query_int(self.path, "days", 30, 0, 36500)
             day_rows = history.days(count, sun)
             self._json({
                 "days": day_rows, "months": history.months(history.days(0, sun)) if count == 0 or count > 92 else [],
-                "totals": history.totals(day_rows), "today": history.today_curve(),
+                "totals": history.totals(day_rows), "today": history.today_curve(), "forecast": forecast.summary(),
                 "sessions": history.sessions(count)[:60], "events": history.events(count, 80),
                 "hours_labels": history.HOURS_LABELS,
                 "array": array_watts(config), "sun_min_watts": sun,
@@ -1997,6 +2049,7 @@ def main() -> None:
     inv: Inverter | SrneInverter | None = None
     recorder = history.Recorder()
     atexit.register(recorder.close)  # keep the partial 5-minute slot on SIGTERM
+    forecast.start_background(load_config)  # hourly, in its own thread
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     last_print = 0.0
     waiting_said = False

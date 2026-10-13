@@ -295,6 +295,7 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Car connection", ("control", "shed_radius_meters"), "number", "Shed radius (m)", {"min": 20, "max": 2000}),
     ("Site and hardware", ("site", "latitude"), "number", "Shed latitude", {"min": -90, "max": 90}),
     ("Site and hardware", ("site", "longitude"), "number", "Shed longitude", {"min": -180, "max": 180}),
+    ("Site and hardware", ("site", "forecast"), "bool", "Solar forecast from forecast.solar (sends the shed's coordinates and array there once an hour)", {}),
     ("Site and hardware", ("tesla", "charge_voltage"), "number", "Car circuit voltage (V)", {"min": 100, "max": 250}),
     ("Site and hardware", ("tesla", "circuit_max_amps"), "int", "Circuit amp limit, from the wiring (A)", {"min": 5, "max": 48}),
     ("Site and hardware", ("inverter", "idle_watts"), "number", "Inverter idle draw (W)", {"min": 0, "max": 500}),

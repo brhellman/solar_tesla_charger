@@ -4,7 +4,8 @@
     "latitude": 0.0,
     "longitude": 0.0,
     "timezone": "America/New_York",
-    "comment": "Set the shed's latitude/longitude in Settings > Site and hardware. Cloud backends refuse to command the car until it is within shed_radius_meters of this spot."
+    "comment": "Set the shed's latitude/longitude in Settings > Site and hardware. Cloud backends refuse to command the car until it is within shed_radius_meters of this spot.",
+    "forecast": true
   },
   "array": {
     "pv1": {

@@ -68,6 +68,13 @@ CREATE TABLE IF NOT EXISTS events (
   data TEXT                       -- JSON with the numbers behind it
 );
 CREATE INDEX IF NOT EXISTS events_day ON events(day);
+CREATE TABLE IF NOT EXISTS forecast (
+  day TEXT PRIMARY KEY,
+  kwh_ahead REAL,                 -- the first forecast seen for this day (usually made the day before)
+  kwh REAL,                       -- the latest forecast for this day
+  watts TEXT,                     -- JSON [[epoch, watts], ...] of the latest forecast
+  fetched REAL
+);
 """
 
 # Columns added after the first release; ALTER TABLE on open so old files keep working.
@@ -330,7 +337,13 @@ def days(count: int, sun_min_watts: float = 200) -> list[dict[str, Any]]:
         return []
     with _connect(readonly=True) as conn:
         rows = [dict(r) for r in conn.execute(DAY_SQL, {"since": _since(count), "sun": sun_min_watts})]
+        try:
+            fc = {r["day"]: r["kwh_ahead"] for r in conn.execute("SELECT day, kwh_ahead FROM forecast WHERE day >= ?", (_since(count),))}
+        except sqlite3.OperationalError:
+            fc = {}
     for r in rows:
+        ahead = fc.get(r["day"])  # the day-ahead forecast is the fair comparison with what the sun did
+        r["forecast_kwh"] = round(ahead, 2) if ahead is not None else None
         for key in ("sun_secs", "secs", *SECS_KEYS):
             name = "hours_recorded" if key == "secs" else key[:-5] + "_hours"
             r[name] = round((r.pop(key) or 0) / 3600, 2)
@@ -373,13 +386,39 @@ def totals(day_rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def today_curve() -> list[dict[str, Any]]:
-    """5-minute points for today: average watts and SOC, for the Stats chart."""
+    return day_curve(date.today().isoformat())
+
+
+def store_forecast(day: str, kwh: float, watts: list[list[float]]) -> None:
+    try:
+        with _connect() as conn:
+            conn.execute(
+                "INSERT INTO forecast (day, kwh_ahead, kwh, watts, fetched) VALUES (?,?,?,?,?)"
+                " ON CONFLICT(day) DO UPDATE SET kwh=excluded.kwh, watts=excluded.watts, fetched=excluded.fetched",
+                (day, kwh, kwh, json.dumps(watts), time.time()))
+    except sqlite3.Error as exc:
+        print(f"forecast not stored: {exc}", flush=True)
+
+
+def forecast_for(day: str) -> dict[str, Any]:
+    """Stored forecast for one day: {"kwh_ahead", "kwh", "watts": [[epoch, w], ...]} or {}."""
+    if not DB_PATH.exists():
+        return {}
+    with _connect(readonly=True) as conn:
+        try:
+            r = conn.execute("SELECT kwh_ahead, kwh, watts FROM forecast WHERE day = ?", (day,)).fetchone()
+        except sqlite3.OperationalError:
+            return {}
+    return {"kwh_ahead": r["kwh_ahead"], "kwh": r["kwh"], "watts": json.loads(r["watts"] or "[]")} if r else {}
+
+
+def day_curve(day: str) -> list[dict[str, Any]]:
+    """5-minute points for one day (YYYY-MM-DD): average watts, SOC, volts, for the Stats chart."""
     if not DB_PATH.exists():
         return []
     with _connect(readonly=True) as conn:
         rows = conn.execute(
-            "SELECT t, secs, pv1_wh, pv2_wh, pv_wh, load_wh, car_wh, soc, batt_v FROM samples WHERE day = ? ORDER BY t",
-            (date.today().isoformat(),)).fetchall()
+            "SELECT t, secs, pv1_wh, pv2_wh, pv_wh, load_wh, car_wh, soc, batt_v FROM samples WHERE day = ? ORDER BY t", (day,)).fetchall()
     out = []
     for r in rows:
         f = 3600 / r["secs"] if r["secs"] else 0
@@ -387,6 +426,15 @@ def today_curve() -> list[dict[str, Any]]:
                     "pv_w": round((r["pv_wh"] or 0) * f), "load_w": round((r["load_wh"] or 0) * f),
                     "car_w": round((r["car_wh"] or 0) * f), "soc": r["soc"], "batt_v": r["batt_v"]})
     return out
+
+
+def day_bounds() -> tuple[str, str]:
+    """First and last day with data, for the day-zoom arrows."""
+    if not DB_PATH.exists():
+        return "", ""
+    with _connect(readonly=True) as conn:
+        r = conn.execute("SELECT MIN(day), MAX(day) FROM samples").fetchone()
+    return (r[0] or "", r[1] or "")
 
 
 def today_summary() -> dict[str, Any]:

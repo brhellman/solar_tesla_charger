@@ -110,6 +110,29 @@ def test_srne_temperatures() -> None:
     assert st["inverter_temp_c"] == 38.8
 
 
+def test_forecast_and_day_zoom() -> None:
+    import forecast
+
+    cfg = json.loads(json.dumps(CONFIG)); cfg["site"].update(latitude=40.0, longitude=-75.0)
+    assert forecast.planes(cfg) == [(35.0, 0.0, 2.36)]  # two identical south planes merge into one call
+    cfg["array"]["pv2"].update(azimuth=90, panel_count=1)  # east-facing single panel
+    assert forecast.planes(cfg) == [(35.0, 0.0, 1.18), (35.0, -90.0, 0.59)]
+    assert forecast.enabled(cfg) and not forecast.enabled(json.loads(json.dumps(CONFIG)))  # 0,0 = unset
+    cfg["site"]["forecast"] = False
+    assert not forecast.enabled(cfg)
+    parsed = forecast.parse({"watt_hours_day": {"2027-01-15": 5200}, "watts": {"2027-01-15 08:00:00": 100, "2027-01-15 12:00:00": 1800, "bad": 1}})
+    assert parsed["days"] == {"2027-01-15": 5.2} and len(parsed["watts"]) == 2
+    history.store_forecast("2027-01-15", 5.2, parsed["watts"])
+    history.store_forecast("2027-01-15", 4.0, parsed["watts"])  # a later forecast for the same day
+    fc = history.forecast_for("2027-01-15")
+    assert fc["kwh_ahead"] == 5.2 and fc["kwh"] == 4.0 and len(fc["watts"]) == 2
+    rows = history.days(0)
+    assert rows[0]["day"] == "2027-01-15" and rows[0]["forecast_kwh"] == 5.2
+    curve = history.day_curve("2027-01-15")
+    assert len(curve) == 3 and curve[0]["pv_w"] == 2000 and history.day_bounds() == ("2027-01-15", "2027-01-15")
+    assert history.day_curve("1999-01-01") == []
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

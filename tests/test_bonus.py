@@ -174,7 +174,8 @@ def test_failed_bonus_start_ends_the_bonus() -> None:
     c.command(start, NOON + 20)
     assert not st.bonus and "did not answer" in st.bonus_end_reason and st.last_car_refresh == 0.0, vars(st)
     assert st.bonus_retry_after == NOON + 20 + charger.BONUS_RETRY_SECONDS
-    assert c.update_bonus(NOON + 60, plant(0, 20, soc=100), cfg) is None  # inside the window, no new attempt
+    d = c.update_bonus(NOON + 60, plant(0, 20, soc=100), cfg)  # inside the window: no new bonus, only the reset to 70
+    assert d is not None and d.tag == "limit_reset" and d.limit == 70, d
     c.tesla.apply = lambda decision: "ok"
     st.last_command_try = 0
     later = NOON + 20 + charger.BONUS_RETRY_SECONDS + 1

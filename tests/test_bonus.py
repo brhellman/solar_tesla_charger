@@ -240,6 +240,37 @@ def test_sun_elevation() -> None:
     assert real(40.0, -75.0, midnight_utc) < -10, real(40.0, -75.0, midnight_utc)
 
 
+def test_car_away_and_back() -> None:
+    c = controller()
+    cfg = settings()
+    st = c.state
+    st.bonus_day = datetime.fromtimestamp(NOON).date().isoformat()
+    c.tesla.backend = "ble"
+    c.check_zero = lambda: setattr(st, "car_note", st.car_note or "zero ok")  # link fine: the note is the car's
+    c.update_bonus(NOON, plant(0, 20, soc=100), cfg)
+    st.bonus, st.car_limit_sent, st.car_limit = True, 80, 80
+    # The car drove off: the state query finds no car advertising.
+    c.tesla.snapshot = lambda: (_ for _ in ()).throw(RuntimeError("tesla-control state: Error: context deadline exceeded"))
+    c.refresh_car(NOON + 1)
+    assert st.car_note.startswith("away since") and "last 70% of 80%" in st.car_note and not st.car_ready, st.car_note
+    assert not st.bonus and st.bonus_end_reason == "car away" and st.car_limit_wanted == 70
+    assert c.update_bonus(NOON + 2, plant(0, 20, soc=100), cfg) is None  # no reset attempts at an absent car
+    # A car that is here but asleep is not "away".
+    st.car_note, st.car_ready = "complete, 70% of 70%", False
+    c.tesla.snapshot = lambda: (_ for _ in ()).throw(RuntimeError("tesla-control state: Couldn't verify success: context deadline exceeded"))
+    st.last_car_refresh = 0
+    c.refresh_car(NOON + 10)
+    assert st.car_note.startswith("complete"), st.car_note
+    # Back home and plugged in: the note updates and the owed reset goes out.
+    st.car_note, st.car_limit_sent, st.car_limit_wanted, st.limit_tries = "away since 12:00, last 70% of 80%", 80, 70, 6
+    c.tesla.snapshot = lambda: {"charging_state": "Stopped", "amps": 0, "soc": 65, "limit": 80}
+    st.last_car_refresh = 0
+    c.refresh_car(NOON + 7200)
+    assert st.car_note.startswith("stopped") and st.car_ready and st.limit_tries == 0, st.car_note
+    d = c.update_bonus(NOON + 7200, plant(0, 20, soc=99), cfg)
+    assert d is not None and d.tag == "limit_reset", d
+
+
 def test_settings_rules() -> None:
     try:
         settings(bonus_car_limit=60, car_limit_normal=70)

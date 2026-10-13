@@ -752,10 +752,15 @@ class Controller:
             note = "zero ok" if proc.returncode == 0 else f"zero offline: {(proc.stderr.strip().splitlines() or ['ssh failed'])[-1][:120]}"
         except (OSError, subprocess.SubprocessError) as exc:
             note = f"zero offline: {exc}"[:150]
-        if state.car_note and note != state.car_note and (note == "zero ok") != (state.car_note.startswith("zero ok")):
+        was_offline = state.car_note.startswith("zero offline")
+        if state.car_note and (note != "zero ok") != was_offline:
             log(f"pi zero link: {note}")
             self.event("car", f"pi zero link: {note}", action="zero")
-        state.car_note = note
+        if note != "zero ok":
+            state.car_note = note
+        elif was_offline or not state.car_note:
+            state.car_note = note  # link is back; the car itself is asked next
+        # otherwise the link is fine: keep what the car last said about itself
 
     def _start_worthy(self) -> bool:
         plant, inverter = self.last_plant, self.config["inverter"]
@@ -818,7 +823,7 @@ class Controller:
         wanted = state.car_limit_wanted
         if (wanted is not None and wanted != state.car_limit_sent and state.limit_tries < 6
                 and now - state.last_limit_try >= BONUS_LIMIT_RETRY_SECONDS
-                and not state.car_note.startswith(("zero offline", "disconnected"))):
+                and not state.car_note.startswith(("zero offline", "disconnected", "away"))):
             return Decision("limit", 0, 0, f"car limit back to {wanted}%", "limit_reset", limit=wanted)
         return None
 
@@ -866,6 +871,27 @@ class Controller:
         log(f"bonus ended: {why}; car limit goes back to {state.car_limit_wanted}%")
         self.event("bonus", f"bonus ended: {why}; car limit goes back to {state.car_limit_wanted}%", action="bonus_end")
 
+    def _no_contact(self, error: str) -> bool:
+        """Does this Bluetooth error mean the car is not here at all? tesla-control answers
+        "context deadline exceeded" when no car advertises within its connect timeout, and
+        "Couldn't verify success" when the car is here but asleep or still waking."""
+        return self.tesla.backend == "ble" and "deadline exceeded" in error and "verify success" not in error
+
+    def car_away(self, now: float, error: str) -> None:
+        """No Bluetooth contact: the car has left (or is far out of range). Show that, and stop
+        counting on it, until it answers again."""
+        state = self.state
+        if state.car_note.startswith("away"):
+            return
+        last = f", last {state.car_soc:.0f}%" + (f" of {state.car_limit}%" if state.car_limit else "") if state.car_soc is not None else ""
+        state.car_note = f"away since {datetime.fromtimestamp(now).strftime('%H:%M')}{last}"
+        state.car_ready = False
+        log(f"car away: no Bluetooth contact ({error[:100]})")
+        self.event("car", "car away: no Bluetooth contact", action="away", error=error[:200])
+        if state.bonus:
+            self._end_bonus(now, "car away")
+        state.save()
+
     def refresh_car(self, now: float) -> None:
         """Ask the car what it is doing: every 2 min while it should be charging or the
         load looks like it is, otherwise every 30 min (a Bluetooth query can wake a sleeping car)."""
@@ -873,10 +899,13 @@ class Controller:
         interval = 120
         if self.tesla.backend == "ble" and not state.charging and not self._car_sized_load():
             if state.car_note.startswith("complete"):
-                return  # at its limit: no Bluetooth chatter. If it starts again on its own, the load shows it.
-            # Unplugged or stopped: every 30 min, but every 5 min while there is sun to use,
-            # so a car plugged in at noon is not ignored for half an hour.
-            interval = 300 if self._start_worthy() else 1800
+                # At its limit: an hourly check only, so a car that has left is noticed. The query
+                # does not wake a sleeping car; it just fails, which still proves the car is here.
+                interval = 3600
+            else:
+                # Unplugged, stopped or away: every 30 min, but every 5 min while there is sun to use,
+                # so a car plugged in at noon is not ignored for half an hour.
+                interval = 300 if self._start_worthy() else 1800
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard
             CHECK_CAR_PATH.unlink(missing_ok=True)
             interval = 0
@@ -885,15 +914,21 @@ class Controller:
         state.last_car_refresh = now
         if self.tesla.backend == "ble":
             self.check_zero()
-            if not state.car_note.startswith("zero ok"):
+            if state.car_note.startswith("zero offline"):
                 return
         try:
             snap = self.tesla.snapshot()
         except Exception as exc:
-            log(f"car state skipped: {exc}")
+            if self._no_contact(str(exc)):
+                self.car_away(now, str(exc))
+            elif not state.car_note.startswith("away"):
+                log(f"car state skipped: {exc}")
             return
         if snap is None:
             return
+        if state.car_note.startswith("away"):
+            log("car is back in Bluetooth range")
+            self.event("car", "car is back in Bluetooth range", action="back")
         charging_state = snap["charging_state"] or "?"
         state.car_ready = charging_state not in {"Disconnected", "Complete"}
         if state.car_limit_wanted is not None and state.car_limit_wanted != state.car_limit_sent:
@@ -960,8 +995,10 @@ class Controller:
                 state.save()
             self.event("command", f"{label} FAILED: {state.last_error}",
                        action=decision.action, amps=decision.amps, reason=decision.reason, ok=False, error=state.last_error)
-            if state.bonus and decision.action == "start":
-                # A bonus trial start needs no visible sun, so a car that has gone would be
+            if self._no_contact(state.last_error):
+                self.car_away(now, state.last_error)
+            elif state.bonus and decision.action == "start":
+                # A bonus trial start needs no visible sun, so a car that does not answer would be
                 # tried every 30 s all afternoon. Give up for a while and ask the car what it is doing.
                 self._end_bonus(now, f"car did not answer the start ({state.last_error[:80]})")
                 state.last_car_refresh = 0.0

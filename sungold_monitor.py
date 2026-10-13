@@ -1076,7 +1076,7 @@ function drawFlow(s, st) {
   $('fn-grd').className = grid >= 15 || s.grid_active ? 'w bad' : 'w off';
   $('fn-shd').textContent = w(shed);
   const soc = st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' : '';
-  $('fn-car').textContent = st.charging ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : 'idle' + soc);
+  $('fn-car').textContent = st.charging ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : ((st.car || '').startsWith('away') ? 'away' + soc : 'idle' + soc));
   $('fn-car').className = st.charging ? 'w' : 'w off';
   $('fn-port').setAttribute('opacity', st.charging ? '1' : '0.25');
   $('fn-inv').textContent = s.inverter_mode === 'B' ? 'battery' : (s.inverter_mode === 'L' ? 'GRID' : (s.inverter_mode_name || '\\u2014'));
@@ -1122,6 +1122,7 @@ function carWords(st) {
   const note = st.car || '';
   if (note.startsWith('zero offline')) return 'Pi at the car is offline';
   const pct = st.car_soc != null ? Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit + ' %' : '') : '';
+  if (note.startsWith('away')) return 'away, no Bluetooth contact ' + note.slice(5);
   if (note.startsWith('complete')) return 'full' + (pct ? ' (' + pct + ')' : '');
   if (note.startsWith('disconnected')) return 'unplugged' + (pct ? ' (' + pct + ')' : '');
   if (note.startsWith('stopped')) return 'plugged in, not charging' + (pct ? ' (' + pct + ')' : '');

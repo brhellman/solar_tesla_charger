@@ -890,8 +890,8 @@ class Controller:
             planned = time.time() - RESTART_MARK_PATH.stat().st_mtime < 120
         except OSError:
             planned = False
+        RESTART_MARK_PATH.unlink(missing_ok=True)  # a stale marker must not excuse a later, unplanned stop
         if planned:
-            RESTART_MARK_PATH.unlink(missing_ok=True)
             if self.state.charging:
                 log("restart requested from the dashboard or an update: the car keeps charging, the new charger takes over")
             return

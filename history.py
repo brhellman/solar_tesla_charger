@@ -383,6 +383,15 @@ def today_curve() -> list[dict[str, Any]]:
     return out
 
 
+def last_sample() -> dict[str, Any] | None:
+    """The newest 5-minute row, for the dashboard before the inverter answers after a reboot."""
+    if not DB_PATH.exists():
+        return None
+    with _connect(readonly=True) as conn:
+        r = conn.execute("SELECT t, secs, soc, batt_v, car_soc, car_limit FROM samples ORDER BY t DESC LIMIT 1").fetchone()
+    return dict(r) if r else None
+
+
 def events(count: int, limit: int = 200, kinds: tuple[str, ...] = ()) -> list[dict[str, Any]]:
     """Newest first, for the last count days (0 = all)."""
     if not DB_PATH.exists():

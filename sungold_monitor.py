@@ -565,6 +565,11 @@ HTML = """<!doctype html>
   }
   header { padding: calc(1.1rem + var(--sat)) 1rem 0.4rem; display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; }
   .btn.small { padding: 0.4rem 0.9rem; font-size: 0.82rem; margin-top: 0.15rem; white-space: nowrap; }
+  .pill { display: inline-block; margin-top: 0.45rem; padding: 0.22rem 0.75rem; border-radius: 999px; font-size: 0.85rem;
+    border: 1px solid rgba(212,160,23,0.45); background: rgba(212,160,23,0.1); color: #fff; }
+  .pill b { color: var(--gold-soft); font-weight: 700; }
+  .pill.stale { border-color: rgba(255,255,255,0.18); background: transparent; color: var(--muted); }
+  .pill.stale b { color: var(--muted); }
   h1 { margin: 0; font-weight: 600; font-size: 1.45rem; }
   h1 span { color: var(--gold-soft); }
   .sub { color: var(--muted); font-size: 0.85rem; margin-top: 0.2rem; }
@@ -692,6 +697,7 @@ HTML = """<!doctype html>
   <div>
     <h1><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg>Shed <span>solar</span></h1>
     <div class="sub">Solar and battery only, never the grid &middot; <span id="stamp">&hellip;</span></div>
+    <div class="pill" id="hdr-soc" title="Shed battery bank, inverter estimate. Shown on every tab; keeps the last reading when the inverter is quiet.">Battery &hellip;</div>
   </div>
   <button class="btn ghost small" type="button" onclick="logout()" title="Log out on this device">Log out</button>
 </header>
@@ -1037,13 +1043,31 @@ function drawFlow(s, st) {
   $('fn-inv').textContent = s.inverter_mode === 'B' ? 'battery' : (s.inverter_mode === 'L' ? 'GRID' : (s.inverter_mode_name || '\\u2014'));
   $('fn-inv').className = 'w ' + (s.inverter_mode === 'B' ? 'ok' : (s.inverter_mode ? 'bad' : 'off'));
 }
+// The battery pill in the header and the page title: the bank's percentage on every
+// tab, the last reading with its time when the inverter is quiet, the car only while it charges.
+function showSoc(s, st, stale, asOf) {
+  const pct = s.battery_soc != null ? Math.round(s.battery_soc) + ' %' : '\\u2014';
+  let html = 'Battery <b>' + pct + '</b>' + (stale ? asOf : '');
+  let title = pct;
+  if (st && st.charging && st.car_soc != null) {
+    const car = Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit + ' %' : '');
+    html += ' &middot; Car <b>' + car + '</b>';
+    title += ' \\u00b7 car ' + Math.round(st.car_soc) + ' %';
+  }
+  $('hdr-soc').innerHTML = html;
+  $('hdr-soc').className = 'pill' + (stale ? ' stale' : '');
+  document.title = title + ' \\u00b7 Shed Solar';
+}
 async function tick() {
   try {
     const [s, st] = await Promise.all([getJSON('/api/state'), getJSON('/api/status')]);
     const gi = s.grid_import_watts || 0;
     $('pv').innerHTML = (s.pv_watts || 0).toFixed(0) + '<em> W</em>';
     $('batt').innerHTML = (s.battery_volts || 0).toFixed(1) + '<em> V</em>';
-    $('soc').textContent = s.battery_soc != null ? 'SOC ' + s.battery_soc.toFixed(0) + ' % (inverter estimate)' : 'SOC \\u2014';
+    const age = s.time_epoch ? Date.now() / 1000 - s.time_epoch : 0, stale = !s.time_epoch || age > 120;
+    const asOf = stale && s.time_epoch ? ' as of ' + new Date(s.time_epoch * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
+    $('soc').textContent = s.battery_soc != null ? 'SOC ' + s.battery_soc.toFixed(0) + ' %' + (stale ? asOf + ' (inverter not answering)' : ' (inverter estimate)') : 'SOC \\u2014';
+    showSoc(s, st, stale, asOf);
     const net = (s.battery_charge_amps || 0) - (s.battery_discharge_amps || 0);
     $('bflow').textContent = net ? (net > 0 ? 'charging ' : 'discharging ') + Math.abs(net).toFixed(0) + ' A' : '';
     $('pv1').textContent = 'PV1 ' + (s.pv1_watts || 0).toFixed(0) + ' W \u00b7 ' + (s.pv1_voltage || 0).toFixed(0) + ' V ' + (s.pv1_current || 0).toFixed(1) + ' A';
@@ -1058,15 +1082,15 @@ async function tick() {
     $('mode').className = 'value ' + (s.inverter_mode === 'B' ? 'ok' : 'bad');
     drawFlow(s, st);
     const zeroDown = (st.car || '').startsWith('zero offline');
-    $('car').textContent = zeroDown ? 'Zero offline' : (st.charging ? st.amps + ' A' : 'off');
+    $('car').textContent = zeroDown ? 'Car Pi offline' : (st.charging ? st.amps + ' A' + (st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit : '') : '') : 'off');
     $('car').className = 'value ' + (zeroDown ? 'bad' : (st.charging ? 'ok' : ''));
     paused = !!st.paused;
     $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
     $('ctl').textContent = paused ? 'paused' : (st.battery_mode || '') + ' \\u00b7 ' + (st.backend || '') + (st.last_error ? ' \\u00b7 command error' : '');
     $('ctl').className = st.last_error ? 'bad' : '';
     $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
-    $('stamp').textContent = (s.time || '').slice(11, 19) || 'no inverter data';
-  } catch (e) { $('stamp').textContent = 'offline'; }
+    $('stamp').textContent = stale ? 'inverter quiet since ' + ((s.time || '').slice(11, 16) || 'boot') : (s.time || '').slice(11, 19);
+  } catch (e) { $('stamp').textContent = 'offline'; $('hdr-soc').className = 'pill stale'; }
 }
 async function togglePause() {
   if (!paused && !confirm('Pause solar charging? The Pi sends one stop, then leaves the car alone.')) return;
@@ -1620,7 +1644,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(b"", "text/plain", 302, {"Location": "/login"})
         elif path == "/api/state":
-            self._send(_read_bytes(INVERTER_STATE_PATH))
+            if INVERTER_STATE_PATH.exists():
+                self._send(_read_bytes(INVERTER_STATE_PATH))
+            else:  # fresh boot, inverter not answered yet: last known battery numbers from the history
+                last = history.last_sample() or {}
+                self._json({"battery_soc": last.get("soc"), "battery_volts": last.get("batt_v"),
+                            "time_epoch": (last["t"] + last["secs"]) if last else 0, "time": "", "from_history": True})
         elif path == "/api/status":
             status = load_json(STATUS_PATH, {}) or {}
             if "car_watts" not in status:  # charger from before this field: derive it

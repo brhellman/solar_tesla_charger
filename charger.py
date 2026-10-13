@@ -125,8 +125,9 @@ class ControllerState:
     last_car_refresh: float = 0.0
     car_soc: float | None = None
     car_limit: int | None = None
+    car_soc_time: float = 0.0  # when car_soc was last read from the car
 
-    PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released")
+    PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released", "car_soc", "car_limit", "car_soc_time")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -644,6 +645,8 @@ class Controller:
         state = self.state
         interval = 120
         if self.tesla.backend == "ble" and not state.charging and not self._car_sized_load():
+            if state.car_note.startswith("complete"):
+                return  # at its limit: no Bluetooth chatter. If it starts again on its own, the load shows it.
             interval = 1800
         if now - state.last_car_refresh < interval:
             return
@@ -661,7 +664,9 @@ class Controller:
             return
         charging_state = snap["charging_state"] or "?"
         state.car_ready = charging_state not in {"Disconnected", "Complete"}
-        state.car_soc, state.car_limit = snap.get("soc"), snap.get("limit")
+        if snap.get("soc") is not None:
+            state.car_soc, state.car_limit, state.car_soc_time = snap["soc"], snap.get("limit"), now
+            state.save()
         state.car_note = charging_state.lower()
         if state.car_soc is not None:
             state.car_note += f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_limit else f", {state.car_soc:.0f}%"
@@ -833,6 +838,7 @@ class Controller:
                 "car": state.car_note,
                 "car_soc": state.car_soc,
                 "car_limit": state.car_limit,
+                "car_soc_time": state.car_soc_time,
             },
         )
 

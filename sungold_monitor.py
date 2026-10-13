@@ -634,8 +634,15 @@ HTML = """<!doctype html>
   a.btn { text-decoration: none; display: inline-block; }
   .chips .btn { padding: 0.45rem 0.9rem; font-size: 0.85rem; }
   .chips .btn.on { background: var(--gold); color: #1a1404; border-color: var(--gold); }
-  .chart { margin-top: 0.6rem; }
+  .chart { margin-top: 0.6rem; touch-action: pan-y; }
   .chart svg { width: 100%; height: auto; display: block; }
+  .chart [data-tip] { cursor: crosshair; }
+  .legend { display: flex; flex-wrap: wrap; gap: 0.3rem 1rem; margin-top: 0.5rem; font-size: 0.8rem; color: var(--muted); }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 0.4rem; vertical-align: -1px; }
+  .tip { display: none; position: fixed; z-index: 20; pointer-events: none; background: #0b1424; color: #fff; border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 10px; padding: 0.5rem 0.7rem; font-size: 0.82rem; line-height: 1.5; box-shadow: 0 6px 24px rgba(0,0,0,0.5); max-width: 260px; }
+  .tip b { color: var(--gold-soft); }
+  .tip .on { font-weight: 700; }
   .chart text { fill: var(--muted); font-size: 11px; }
   td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
   .nw { white-space: nowrap; }
@@ -820,12 +827,14 @@ HTML = """<!doctype html>
       <div class="kv" id="totals"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
-      <div class="k"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> Per day: PV (gold, PV2 lighter) and car (green), kWh</div>
+      <div class="k"><svg class="ico" aria-hidden="true"><use href="#i-panel"/></svg> Per day, kWh</div>
+      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV1 string</span><span><i class="sw" style="background:#f0d78c"></i>PV2 string (stacked on PV1)</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span></div>
       <div id="chart" class="chart"></div>
       <div class="hint" id="chart-note"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k"><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg> Today, watts through the day</div>
+      <div class="legend"><span><i class="sw" style="background:#d4a017"></i>PV</span><span><i class="sw" style="background:#4c8dff"></i>Shed load, car included</span><span><i class="sw" style="background:#3ecf7a"></i>Car</span><span><i class="sw" style="background:#fff"></i>Hover or touch for the numbers</span></div>
       <div id="today" class="chart"></div>
       <div class="hint" id="today-note"></div>
     </div>
@@ -843,7 +852,7 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k" id="tbl-title">Days</div>
       <div style="overflow-x:auto; margin-top:0.5rem"><table id="days"><thead><tr>
-        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Inv &deg;C</th><th class="r wide">No data h</th>
+        <th>Day</th><th class="r wide">PV1</th><th class="r wide">PV2</th><th class="r">PV kWh</th><th class="r wide">Peak W</th><th class="r">Sun h</th><th class="r">Car kWh</th><th class="r wide">From batt</th><th class="r">Grid</th><th class="r">Min SOC</th><th class="r wide">Min V</th><th class="r wide">Inv &deg;F</th><th class="r wide">No data h</th>
       </tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
@@ -1069,6 +1078,29 @@ window.addEventListener('resize', () => { if ($('stats').classList.contains('on'
 try { statDays = parseInt(localStorage.getItem('statDays') || '30'); } catch (e) {}
 for (const b of document.querySelectorAll('#ranges button')) b.onclick = () => { statDays = parseInt(b.dataset.days); try { localStorage.setItem('statDays', statDays); } catch (e) {} loadStats(); };
 const kwh = v => (v || 0).toFixed(v >= 100 ? 0 : v >= 10 ? 1 : 2);
+const fahr = c => c == null ? null : Math.round(c * 9 / 5 + 32);
+// One tooltip for every chart. Bars carry their text in data-tip; the day curve
+// finds the nearest 5-minute point under the pointer.
+const tip = document.createElement('div'); tip.className = 'tip'; document.body.appendChild(tip);
+function showTip(html, cx, cy) {
+  tip.innerHTML = html; tip.style.display = 'block';
+  const r = tip.getBoundingClientRect();
+  tip.style.left = Math.max(4, Math.min(cx + 14, window.innerWidth - r.width - 6)) + 'px';
+  tip.style.top = (cy - r.height - 16 > 4 ? cy - r.height - 16 : cy + 20) + 'px';
+}
+function hideTip() { tip.style.display = 'none'; }
+const sw = color => '<i class="sw" style="background:' + color + '"></i>';
+function pointerXY(e) { const p = e.touches ? e.touches[0] : e; return [p.clientX, p.clientY]; }
+function barHover(e) {
+  const el = e.target.closest('[data-tip]');
+  if (!el) { hideTip(); return; }
+  const [cx, cy] = pointerXY(e);
+  showTip(el.dataset.tip, cx, cy);
+  if (e.touches) e.preventDefault();
+}
+for (const ev of ['mousemove', 'touchstart', 'touchmove']) $('chart').addEventListener(ev, barHover, {passive: false});
+$('chart').addEventListener('mouseleave', hideTip);
+document.addEventListener('touchstart', e => { if (!e.target.closest('.chart')) hideTip(); }, {passive: true});
 function barChart(rows, key, label) {
   // Stacked PV1/PV2 bar plus a thinner car bar per row. Plain SVG, no library.
   if (!rows.length) return '<p class="hint">Nothing recorded yet.</p>';
@@ -1084,28 +1116,58 @@ function barChart(rows, key, label) {
   const step = Math.ceil(n / (W > 600 ? 14 : 5));
   rows.forEach((r, i) => {
     const x = L + i * bw, w = Math.max(1, bw * 0.62), pv1 = r.pv1_kwh || 0, pv2 = r.pv2_kwh || 0, car = r.car_kwh || 0;
-    const t = r[key] + ': PV ' + kwh(r.pv_kwh) + ' kWh (PV1 ' + kwh(pv1) + ', PV2 ' + kwh(pv2) + '), car ' + kwh(car) + ' kWh';
-    out += '<g><title>' + esc(t) + '</title>' +
-      '<rect x="' + x + '" y="' + y(pv1) + '" width="' + w + '" height="' + (y(0) - y(pv1)) + '" fill="#d4a017"/>' +
-      '<rect x="' + x + '" y="' + y(pv1 + pv2) + '" width="' + w + '" height="' + (y(pv1) - y(pv1 + pv2)) + '" fill="#f0d78c"/>' +
-      '<rect x="' + (x + w * 0.55) + '" y="' + y(car) + '" width="' + (w * 0.45) + '" height="' + (y(0) - y(car)) + '" fill="#3ecf7a" opacity="0.9"/></g>';
+    const tipFor = which => esc('<b>' + esc(r[key]) + '</b><br>' + [
+      ['pv1', '#d4a017', 'PV1 string', kwh(pv1) + ' kWh'], ['pv2', '#f0d78c', 'PV2 string', kwh(pv2) + ' kWh'],
+      ['pv', '#d4a017', 'PV total', kwh(r.pv_kwh) + ' kWh'], ['car', '#3ecf7a', 'Car', kwh(car) + ' kWh' + (r.car_from_batt_kwh ? ' (' + kwh(r.car_from_batt_kwh) + ' from battery)' : '')],
+    ].map(([k, c, name, v]) => '<span' + (k === which ? ' class="on"' : '') + '>' + sw(c) + name + ': ' + v + '</span>').join('<br>'));
+    // Invisible full-height hit area behind the bars so thin bars and empty days still answer.
+    out += '<g><rect x="' + x + '" y="' + T + '" width="' + bw + '" height="' + (H - T - B) + '" fill="transparent" data-tip="' + tipFor('pv') + '"/>' +
+      '<rect x="' + x + '" y="' + y(pv1) + '" width="' + w + '" height="' + (y(0) - y(pv1)) + '" fill="#d4a017" data-tip="' + tipFor('pv1') + '"/>' +
+      '<rect x="' + x + '" y="' + y(pv1 + pv2) + '" width="' + w + '" height="' + (y(pv1) - y(pv1 + pv2)) + '" fill="#f0d78c" data-tip="' + tipFor('pv2') + '"/>' +
+      '<rect x="' + (x + w * 0.55) + '" y="' + y(car) + '" width="' + (w * 0.45) + '" height="' + (y(0) - y(car)) + '" fill="#3ecf7a" opacity="0.9" data-tip="' + tipFor('car') + '"/></g>';
     if (i % step === 0) out += '<text x="' + (x + w / 2) + '" y="' + (H - 8) + '" text-anchor="middle">' + esc(label(r[key])) + '</text>';
   });
   return out + '</svg>';
 }
+let dayGeom = null;  // what dayChart drew, so the hover can find the point under the pointer
+function dayHover(e) {
+  const g = dayGeom, svg = $('today').querySelector('svg');
+  if (!g || !svg) return;
+  const [cx, cy] = pointerXY(e), box = svg.getBoundingClientRect();
+  const px = (cx - box.left) * g.W / box.width;  // viewBox units
+  let best = null, dist = 1e9;
+  for (const p of g.points) { const d = Math.abs(g.x(p.t) - px); if (d < dist) { dist = d; best = p; } }
+  if (!best || dist > g.W / 12) { hideTip(); svg.querySelector('#marker').setAttribute('opacity', 0); return; }
+  const when = new Date(best.t * 1000), hhmm = when.getHours() + ':' + String(when.getMinutes()).padStart(2, '0');
+  const rows = [['#d4a017', 'PV', best.pv_w + ' W' + (best.pv2_w ? ' (PV1 ' + best.pv1_w + ', PV2 ' + best.pv2_w + ')' : '')],
+                ['#4c8dff', 'Shed load, car included', best.load_w + ' W'], ['#3ecf7a', 'Car', best.car_w + ' W']];
+  let html = '<b>' + hhmm + '</b> (5-minute average)<br>' + rows.map(([c, n, v]) => sw(c) + n + ': ' + v).join('<br>');
+  if (best.soc != null) html += '<br>' + sw('#fff') + 'Battery: ' + best.soc + ' %' + (best.batt_v ? ', ' + best.batt_v + ' V' : '');
+  showTip(html, cx, cy);
+  const m = svg.querySelector('#marker'), xx = g.x(best.t).toFixed(1);
+  m.setAttribute('opacity', 1);
+  m.querySelector('line').setAttribute('x1', xx); m.querySelector('line').setAttribute('x2', xx);
+  m.querySelectorAll('circle').forEach((c, i) => { c.setAttribute('cx', xx); c.setAttribute('cy', g.y(best[['pv_w', 'load_w', 'car_w'][i]] || 0).toFixed(1)); });
+  if (e.touches) e.preventDefault();
+}
+for (const ev of ['mousemove', 'touchstart', 'touchmove']) $('today').addEventListener(ev, dayHover, {passive: false});
+$('today').addEventListener('mouseleave', () => { hideTip(); const m = $('today').querySelector('#marker'); if (m) m.setAttribute('opacity', 0); });
 function dayChart(points) {
-  if (!points.length) return '<p class="hint">No readings yet today.</p>';
+  if (!points.length) { dayGeom = null; return '<p class="hint">No readings yet today.</p>'; }
   const W = Math.max(320, $('today').clientWidth || 980), H = W < 600 ? 170 : 200, L = 38, B = 22, T = 10;
   const d0 = new Date(points[0].t * 1000); d0.setHours(0, 0, 0, 0);
   const x = t => L + (W - L - 8) * ((t * 1000 - d0.getTime()) / 864e5);
   const top = Math.max(100, ...points.map(p => Math.max(p.pv_w, p.load_w, p.car_w))) * 1.1;
   const y = v => T + (H - T - B) * (1 - v / top);
+  dayGeom = {points, W, x, y};
   let out = '<svg viewBox="0 0 ' + W + ' ' + H + '">';
   for (let i = 0; i <= 4; i++) { const v = top * i / 4; out += '<line x1="' + L + '" x2="' + W + '" y1="' + y(v) + '" y2="' + y(v) + '" stroke="rgba(255,255,255,0.08)"/><text x="' + (L - 4) + '" y="' + (y(v) + 4) + '" text-anchor="end">' + Math.round(v) + '</text>'; }
   for (let h = 0; h <= 24; h += (W < 600 ? 6 : 3)) { const xx = L + (W - L - 8) * h / 24; out += '<text x="' + xx + '" y="' + (H - 6) + '" text-anchor="middle">' + h + ':00</text>'; }
   const line = (k, color, width) => '<polyline fill="none" stroke="' + color + '" stroke-width="' + width + '" points="' + points.map(p => x(p.t).toFixed(1) + ',' + y(p[k] || 0).toFixed(1)).join(' ') + '"/>';
   const area = '<polygon fill="rgba(212,160,23,0.25)" points="' + x(points[0].t).toFixed(1) + ',' + y(0) + ' ' + points.map(p => x(p.t).toFixed(1) + ',' + y(p.pv_w).toFixed(1)).join(' ') + ' ' + x(points[points.length - 1].t).toFixed(1) + ',' + y(0) + '"/>';
-  return out + area + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + '</svg>';
+  const marker = '<g id="marker" opacity="0"><line y1="' + T + '" y2="' + (H - B) + '" stroke="rgba(255,255,255,0.5)" stroke-dasharray="3 3"/>' +
+    ['#d4a017', '#4c8dff', '#3ecf7a'].map(c => '<circle r="4" fill="' + c + '" stroke="#0b1424" stroke-width="1.5"/>').join('') + '</g>';
+  return out + area + line('pv_w', '#d4a017', 2) + line('load_w', '#4c8dff', 1.5) + line('car_w', '#3ecf7a', 2) + marker + '</svg>';
 }
 async function loadStats() {
   for (const b of document.querySelectorAll('#ranges button')) b.classList.toggle('on', parseInt(b.dataset.days) === statDays);
@@ -1125,9 +1187,9 @@ async function loadStats() {
   const monthly = h.months.length > 0 && h.days.length > 92;
   const rows = monthly ? h.months : h.days;
   $('chart').innerHTML = barChart(rows, monthly ? 'month' : 'day', v => monthly ? v.slice(2) : v.slice(5));
-  $('chart-note').textContent = monthly ? 'One bar per month. Hover a bar for its numbers.' : (rows.length ? 'Hover or tap a bar for its numbers.' : '');
+  $('chart-note').textContent = monthly ? 'One bar per month. Hover or touch a bar for its numbers.' : (rows.length ? 'Hover or touch a bar for its numbers.' : '');
   $('today').innerHTML = dayChart(h.today);
-  $('today-note').textContent = h.today.length ? 'Gold: PV. Blue: shed load including the car. Green: car.' : '';
+  $('today-note').textContent = '';
   $('tbl-title').textContent = monthly ? 'Months' : 'Days';
   const n = v => v == null ? '—' : v;
   const hrs = v => (v || 0).toFixed(1);
@@ -1135,11 +1197,11 @@ async function loadStats() {
     '<tr><td class="nw">' + esc(r.day || r.month) + '</td><td class="r wide">' + kwh(r.pv1_kwh) + '</td><td class="r wide">' + kwh(r.pv2_kwh) + '</td><td class="r"><b>' + kwh(r.pv_kwh) +
     '</b></td><td class="r wide">' + Math.round(r.pv_w_max || 0) + '</td><td class="r">' + hrs(r.sun_hours) + '</td><td class="r">' + kwh(r.car_kwh) +
     '</td><td class="r wide">' + kwh(r.car_from_batt_kwh) + '</td><td class="r">' + kwh(r.grid_kwh) + '</td><td class="r">' + n(r.soc_min) + '</td><td class="r wide">' + n(r.batt_v_min) +
-    '</td><td class="r wide">' + n(r.temp_max) + '</td><td class="r wide">' + hrs(r.nodata_hours) + '</td></tr>'
+    '</td><td class="r wide">' + n(fahr(r.temp_max)) + '</td><td class="r wide">' + hrs(r.nodata_hours) + '</td></tr>'
   ).join('') || '<tr><td colspan="13">No days yet.</td></tr>';
   const why = Object.entries(h.hours_labels).map(([k, label]) => cell(label, hrs(t[k]) + ' h'));
   why.push(cell('charging', hrs(t.car_hours) + ' h'), cell('hours recorded', hrs(t.hours_recorded) + ' h'));
-  if (t.temp_max != null) why.push(cell('inverter hottest module', t.temp_max + ' \u00b0C'));
+  if (t.temp_max != null) why.push(cell('inverter hottest module', fahr(t.temp_max) + ' \u00b0F'));
   $('why').innerHTML = t.days ? why.join('') : '<div class="hint">Nothing yet.</div>';
   const sess = h.sessions || [];
   $('sess-title').textContent = 'Charging sessions, ' + label + (sess.length ? ' (' + sess.length + (sess.length >= 60 ? '+' : '') + ')' : '');
@@ -1248,7 +1310,7 @@ async function loadPi() {
   const p = await getJSON('/api/pi');
   const w = p.wifi || {};
   const wifi = w.hotspot ? 'FALLBACK HOTSPOT shed-pi' : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
-  const cpu = p.cpu_temp != null ? p.cpu_temp.toFixed(0) + ' \\u00b0C' : 'n/a';
+  const cpu = p.cpu_temp != null ? fahr(p.cpu_temp) + ' \\u00b0F' : 'n/a';
   const rows = [
     ['Hostname', p.hostname + '.local'], ['Addresses', (p.addresses || []).join(', ') || 'none'],
     ['Secure address', p.https_port ? 'https://' + p.hostname + '.local:' + p.https_port + ' (certificate setup: /setup)' : 'off (openssl missing?); plain http only'],

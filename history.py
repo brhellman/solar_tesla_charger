@@ -492,7 +492,7 @@ def report(count: int = 7, sun_min_watts: float = 200) -> str:
         f"  from battery (est): {t.get('car_from_batt_kwh', 0):.2f} kWh",
         f"Battery in / out:     {t.get('batt_in_kwh', 0):.2f} / {t.get('batt_out_kwh', 0):.2f} kWh   lowest SOC {t.get('soc_min')}%",
         f"Grid import:          {t.get('grid_kwh', 0):.3f} kWh over {t.get('grid_hours', 0):.1f} h   (target 0)",
-        f"Inverter max temp:    {t.get('temp_max') if t.get('temp_max') is not None else '?'} C",
+        f"Inverter max temp:    {round(t['temp_max'] * 9 / 5 + 32) if t.get('temp_max') is not None else '?'} F",
         "Hours not charging because:",
     ]
     lines += [f"  {label:36} {t.get(key, 0):6.1f} h" for key, label in HOURS_LABELS.items()]

@@ -1121,7 +1121,8 @@ function headline(st, chargerStale) {
 function carWords(st) {
   const note = st.car || '';
   if (note.startsWith('zero offline')) return 'Pi at the car is offline';
-  const pct = st.car_soc != null ? Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit + ' %' : '') : '';
+  const old = st.car_soc_time && Date.now() / 1000 - st.car_soc_time > 3600 ? ' as of ' + hhmm(st.car_soc_time) : '';
+  const pct = st.car_soc != null ? Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit + ' %' : '') + old : '';
   if (note.startsWith('away')) return 'away, no Bluetooth contact ' + note.slice(5);
   if (note.startsWith('complete')) return 'full' + (pct ? ' (' + pct + ')' : '');
   if (note.startsWith('disconnected')) return 'unplugged' + (pct ? ' (' + pct + ')' : '');

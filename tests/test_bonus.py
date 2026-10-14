@@ -271,6 +271,36 @@ def test_car_away_and_back() -> None:
     assert d is not None and d.tag == "limit_reset", d
 
 
+def test_wake_when_policy_would_charge() -> None:
+    c = controller()
+    c.settings = cfg = settings(battery_assist_watts=1000)  # reserve: the battery may run the car at night
+    st = c.state
+    st.car_note, st.car_soc, st.car_limit, st.car_ready = "disconnected, 67% of 80%", 67, 80, False
+    c.tesla.backend = "ble"
+    c.check_zero = lambda: None
+    woke = []
+    c.tesla.wake = lambda: woke.append(1)
+    c.tesla.snapshot = lambda: {"charging_state": "Stopped", "amps": 0, "soc": 67, "limit": 80}
+    night = charger.Plant(pv_watts=0, battery_soc=91, battery_volts=53, load_watts=8, grid_import_watts=0, grid_active=False,
+                          inverter_mode="B", source="t", age_seconds=1, battery_watts=-10)
+    c.last_plant = night
+    assert c._would_start(NOON)
+    c.refresh_car(NOON)
+    assert woke == [1] and st.car_ready and st.car_note.startswith("stopped"), st.car_note
+    # Not again within the hour, and not at all when sun_only would not charge at night.
+    st.last_car_refresh = 0
+    c.refresh_car(NOON + 600)
+    assert woke == [1]
+    c.settings = settings(battery_mode="sun_only")
+    st.last_car_refresh, st.last_wake = 0, 0
+    c.refresh_car(NOON + 7200)
+    assert woke == [1]
+    # The dashboard button always wakes.
+    charger.CHECK_CAR_PATH.write_text("")
+    c.refresh_car(NOON + 7300)
+    assert woke == [1, 1]
+
+
 def test_settings_rules() -> None:
     try:
         settings(bonus_car_limit=60, car_limit_normal=70)

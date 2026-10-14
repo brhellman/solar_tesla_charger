@@ -151,6 +151,7 @@ class ControllerState:
     last_limit_try: float = 0.0
     limit_tries: int = 0  # failed limit changes today
     last_amp_down: float = 0.0  # when amps last went down (a bonus probe waits a while after that)
+    last_wake: float = 0.0  # when we last woke the car just to ask it what it is doing
 
     # car_ready/car_note too: a restart must not forget that the car said "complete"
     # and start sending commands to a full, sleeping car.
@@ -429,6 +430,11 @@ class Tesla:
         if ble.get("ssh_host"):
             argv = ["ssh", *ssh_options(), ssh_target(ble["ssh_host"]), shlex.join(argv)]
         return argv
+
+    def wake(self) -> None:
+        """Wake the car so a state query answers. Bluetooth only; the cloud backends read cached state."""
+        if self.backend == "ble":
+            self._ble_wake()
 
     def _ble_wake(self) -> None:
         """Wake the car and wait until it answers a state query (it takes 10-30 s after the wake)."""
@@ -823,7 +829,7 @@ class Controller:
         wanted = state.car_limit_wanted
         if (wanted is not None and wanted != state.car_limit_sent and state.limit_tries < 6
                 and now - state.last_limit_try >= BONUS_LIMIT_RETRY_SECONDS
-                and not state.car_note.startswith(("zero offline", "disconnected", "away"))):
+                and not state.car_note.startswith(("zero offline", "away"))):
             return Decision("limit", 0, 0, f"car limit back to {wanted}%", "limit_reset", limit=wanted)
         return None
 
@@ -892,6 +898,27 @@ class Controller:
             self._end_bonus(now, "car away")
         state.save()
 
+    def _wake_due(self, now: float) -> bool:
+        """Wake the car for a state query: hourly, only when the policy would start charging it and
+        it is here but not known to be plugged in and charging (or is at its limit)."""
+        state = self.state
+        if self.tesla.backend != "ble" or now - state.last_wake < 3600 or state.charging:
+            return False
+        if state.car_note and not state.car_note.startswith(("disconnected", "stopped", "zero ok")):
+            return False
+        return self._would_start(now)
+
+    def _would_start(self, now: float) -> bool:
+        """Would the policy start the car right now if the car were plugged in and ready?"""
+        state, plant = self.state, self.last_plant
+        if plant is None or state.charging:
+            return False
+        if state.car_soc is not None and state.car_soc >= car_limit(state, self.settings):
+            return False
+        probe = ControllerState(**{k: getattr(state, k) for k in state.PERSIST})
+        probe.car_ready, probe.charging, probe.amps = True, False, 0
+        return decide(plant, probe, self.config, self.settings, deque(), now).tag in {"start", "cooldown"}
+
     def refresh_car(self, now: float) -> None:
         """Ask the car what it is doing: every 2 min while it should be charging or the
         load looks like it is, otherwise every 30 min (a Bluetooth query can wake a sleeping car)."""
@@ -906,9 +933,10 @@ class Controller:
                 # Unplugged, stopped or away: every 30 min, but every 5 min while there is sun to use,
                 # so a car plugged in at noon is not ignored for half an hour.
                 interval = 300 if self._start_worthy() else 1800
-        if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard
+        wake = False
+        if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
-            interval = 0
+            interval, wake = 0, True
         if now - state.last_car_refresh < interval:
             return
         state.last_car_refresh = now
@@ -917,6 +945,12 @@ class Controller:
             if state.car_note.startswith("zero offline"):
                 return
         try:
+            if wake or self._wake_due(now):
+                # A sleeping car does not answer and plugging it in does not wake it, so a car last
+                # seen unplugged would be ignored all night. When the policy would charge it right
+                # now, wake it once an hour and ask.
+                state.last_wake = now
+                self.tesla.wake()
             snap = self.tesla.snapshot()
         except Exception as exc:
             if self._no_contact(str(exc)):
@@ -1013,6 +1047,7 @@ class Controller:
                 state.amps = decision.amps
             if decision.tag == "bonus":
                 self._arm_bonus(now, int(decision.limit or 0))
+            state.last_car_refresh = 0.0  # the car is awake now: ask it what it is doing
             state.save()
             return result
         if decision.action == "start":

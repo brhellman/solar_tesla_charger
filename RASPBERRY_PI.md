@@ -68,6 +68,7 @@ The first run also prepares the Pi for life in a shed, so you don't have to:
 - journal in RAM and no swap file, so the SD card is barely written
 - Wi-Fi power saving off, which is what usually makes a remote Pi vanish from the network
 - the Pi 4's hardware watchdog, so a locked-up kernel reboots itself within 15 s (needs one reboot after the first install; the installer says so)
+- automatic security updates every day (`auto_updates.sh`, unattended-upgrades). When an update needs a reboot, the Pi reboots at 03:30 (the car Pi at 03:00), when there is no sun to charge from. Run `sudo ./auto_updates.sh` to set it up again.
 - a systemd watchdog on both services, so a hung loop is restarted after 5 minutes
 - a network watchdog: no network for 4 minutes bounces Wi-Fi; 8 minutes starts the Pi's own **fallback hotspot** `shed-pi` (password printed by the installer and shown on the Pi tab). Join it from a phone, open `https://10.42.0.1:8443`, and give the Pi a working Wi-Fi network on the Pi tab. Every 10 minutes the hotspot drops to retry the real network.
 - a **Pi tab** on the dashboard: addresses, Wi-Fi signal, temperature, service health, Wi-Fi scan and join, restart services, reboot, shut down. The Logs tab shows the system journal, so inverter cable problems are visible without SSH.

@@ -69,7 +69,7 @@ for dev in /sys/class/net/wl*; do
   [ -e "$dev" ] && command -v iw >/dev/null && sudo iw dev "$(basename "$dev")" set power_save off 2>/dev/null || true
 done
 
-step "Bonjour: advertise shed-pi.local over IPv4 only (iPhones pick the IPv6 answer first and then stall)"
+step "Bonjour: advertise $(hostname).local over IPv4 only (iPhones pick the IPv6 answer first and then stall)"
 if [ -f /etc/avahi/avahi-daemon.conf ]; then
   sudo sed -i -E 's/^#?\s*use-ipv6=.*/use-ipv6=no/; s/^#?\s*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/; s/^#?\s*publish-a-on-ipv6=.*/publish-a-on-ipv6=no/' /etc/avahi/avahi-daemon.conf
   grep -q '^publish-aaaa-on-ipv4=' /etc/avahi/avahi-daemon.conf || sudo sed -i 's/^\[publish\]/[publish]\npublish-aaaa-on-ipv4=no/' /etc/avahi/avahi-daemon.conf
@@ -127,16 +127,17 @@ fi
 
 HOTSPOT_PW=""
 if command -v nmcli >/dev/null; then
-  step "Fallback hotspot 'shed-pi' (only comes up when the Pi cannot reach your Wi-Fi)"
+  HOTSPOT_SSID=$(hostname)   # named after the Pi
+  step "Fallback hotspot '$HOTSPOT_SSID' (only comes up when the Pi cannot reach your Wi-Fi)"
   if [ ! -f hotspot.txt ]; then
     as_user .venv/bin/python -c 'from common import new_password; print(new_password())' > hotspot.txt
   fi
   chmod 600 hotspot.txt
   HOTSPOT_PW=$(cat hotspot.txt)
   if sudo nmcli -t -f NAME con show 2>/dev/null | grep -qx shed-hotspot; then
-    sudo nmcli con modify shed-hotspot wifi-sec.psk "$HOTSPOT_PW" >/dev/null
+    sudo nmcli con modify shed-hotspot 802-11-wireless.ssid "$HOTSPOT_SSID" wifi-sec.psk "$HOTSPOT_PW" >/dev/null
   else
-    sudo nmcli con add type wifi ifname wlan0 con-name shed-hotspot autoconnect no ssid shed-pi \
+    sudo nmcli con add type wifi ifname wlan0 con-name shed-hotspot autoconnect no ssid "$HOTSPOT_SSID" \
       mode ap 802-11-wireless.band bg ipv4.method shared ipv6.method disabled \
       wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$HOTSPOT_PW" >/dev/null ||
       echo "   (could not create the hotspot connection; NetworkManager may not be running yet)"
@@ -230,7 +231,7 @@ if [ -n "$HOTSPOT_PW" ]; then
   echo
   echo " If the Pi ever cannot reach your Wi-Fi for 8 minutes, it starts its own"
   echo " hotspot. Join it from a phone and open https://10.42.0.1:${HTTPS_PORT}"
-  echo "   Wi-Fi name: shed-pi    password: ${HOTSPOT_PW}"
+  echo "   Wi-Fi name: ${HOTSPOT_SSID}    password: ${HOTSPOT_PW}"
 fi
 echo
 echo " The car backend starts as dry-run. Set it up in Settings > Car connection."

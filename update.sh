@@ -3,11 +3,14 @@
 # Pi's own config.json, settings, password, history, certificates and hotspot password.
 # A charging car keeps charging: the charger is told the restart is planned.
 #
-#   ./update.sh                      # to shed-pi.local as the current user
+#   ./update.sh                  # to the Pi in .deploy_target, else shed-pi.local as you
 #   ./update.sh pi@192.168.1.50  # another address or user
+#
+# .deploy_target (one line, e.g. pi@192.168.1.50) is ignored by git, so your
+# own address never ends up in the repo.
 set -euo pipefail
 cd "$(dirname "$0")"
-TARGET=${1:-$USER@shed-pi.local}
+TARGET=${1:-$(cat .deploy_target 2>/dev/null || echo "$USER@shed-pi.local")}
 command -v rsync >/dev/null || { echo "rsync is needed on this computer"; exit 1; }
 if git rev-parse --git-dir >/dev/null 2>&1; then
   # "build 143 (302ea18) 2026-10-13 06:40": the commit count is the build number, shown in the dashboard footer.

@@ -3,7 +3,7 @@
 # every 2 minutes.
 #
 #   no gateway for  4 min: bounce Wi-Fi
-#   no gateway for  8 min: start the fallback hotspot "shed-pi", so you can
+#   no gateway for  8 min: start the fallback hotspot (named after the Pi), so you can
 #                          reach the Pi from a phone at https://10.42.0.1:8443
 #   hotspot up, every 10 min: drop it and try the real network again
 #   offline for 6 hours: reboot, in case the Wi-Fi driver is wedged
@@ -14,7 +14,7 @@
 
 STATE=/run/solar-net-fails
 HOTSPOT=shed-hotspot              # NetworkManager connection name
-SSID=${HOTSPOT_SSID:-shed-pi}     # its Wi-Fi name, for the log line
+SSID=${HOTSPOT_SSID:-$(hostname)}  # its Wi-Fi name, for the log line
 TAG=solar-net
 
 fails=$(cat "$STATE" 2>/dev/null || echo 0)

@@ -68,8 +68,8 @@ CONTROLLER_STATE_PATH = HERE / "controller_state.json"
 REPORT_PATH = HERE / "weekly_report.txt"
 AUTH_PATH = HERE / "auth.json"
 
-# SSH from this Pi to the Pi Zero near the car (ble backend). The key pair is
-# made on your computer by zero/prepare_zero_card.sh; the Zero trusts the
+# SSH from this Pi to the car Pi near the car (ble backend). The key pair is
+# made on your computer by zero/prepare_zero_card.sh; the car Pi trusts the
 # public half from its first boot.
 BLE_SSH_KEY = HERE / "zero" / "ble_ssh_key"
 
@@ -282,7 +282,7 @@ def list_ports() -> list[str]:
 BACKENDS = {
     "dry_run": "Dry run: log decisions, never touch the car",
     "tessie": "Tessie (cloud)",
-    "ble": "Bluetooth via tesla-control (local, this Pi or a Pi Zero)",
+    "ble": "Bluetooth via tesla-control (local, this Pi or a car Pi)",
     "tesla_owner": "Tesla owner API (legacy, may be refused)",
 }
 
@@ -299,7 +299,7 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Car connection", ("tesla", "vin"), "text", "Tesla VIN", {"pattern": r"[A-HJ-NPR-Z0-9]{17}|YOUR_VIN", "upper": True}),
     ("Car connection", ("tesla_api", "tessie_token"), "secret", "Tessie access token", {}),
     ("Car connection", ("tesla_api", "tesla_access_token"), "secret", "Tesla owner access token", {}),
-    ("Car connection", ("tesla_api", "ble", "ssh_host"), "text", "Pi Zero SSH host, e.g. pi@car-zero.local (blank = this Pi)",
+    ("Car connection", ("tesla_api", "ble", "ssh_host"), "text", "Car Pi SSH host, e.g. pi@car-zero.local (blank = this Pi)",
      {"pattern": r"([A-Za-z0-9_][\w.-]*@)?([A-Za-z0-9][\w.-]*)?"}),
     ("Car connection", ("tesla_api", "ble", "key_file"), "text", "Bluetooth private key path on that machine",
      {"pattern": r"([A-Za-z0-9_~/][\w./~-]*)?"}),
@@ -311,6 +311,9 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Site and hardware", ("site", "forecast"), "bool", "Solar forecast from forecast.solar (sends the shed's coordinates and array there once an hour)", {}),
     ("Site and hardware", ("tesla", "charge_voltage"), "number", "Car circuit voltage (V)", {"min": 100, "max": 250}),
     ("Site and hardware", ("tesla", "circuit_max_amps"), "int", "Circuit amp limit, from the wiring (A)", {"min": 5, "max": 48}),
+    ("Site and hardware", ("batteries", "count"), "int", "Number of batteries", {"min": 1, "max": 32}),
+    ("Site and hardware", ("batteries", "amp_hours_each"), "number", "Amp-hours per battery (Ah)", {"min": 5, "max": 1000}),
+    ("Site and hardware", ("batteries", "nominal_volts"), "number", "Battery bank nominal volts (51.2 for 16S LiFePO4)", {"min": 44, "max": 60}),
     ("Site and hardware", ("inverter", "idle_watts"), "number", "Inverter idle draw (W)", {"min": 0, "max": 500}),
     ("Site and hardware", ("inverter", "shed_other_load_watts"), "number", "Other shed load if not measured (W)", {"min": 0, "max": 3000}),
     ("Solar array", ("array", "pv1", "panel_count"), "int", "PV1: number of panels", {"min": 0, "max": 40}),

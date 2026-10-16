@@ -21,7 +21,7 @@ from typing import Any
 
 from common import HERE, RESTART_MARK_PATH, VERSION_PATH, ssh_options, ssh_target
 
-HOTSPOT_SSID = "shed-pi"
+HOTSPOT_SSID = socket.gethostname()  # install.sh names the fallback hotspot after the Pi
 HOTSPOT_CONNECTION = "shed-hotspot"
 HOTSPOT_PATH = HERE / "hotspot.txt"  # password, written by install.sh
 HOTSPOT_URL = "https://10.42.0.1:8443"  # the certificate covers this address too
@@ -271,11 +271,11 @@ BLE_ACTIONS = {
 
 
 def zero_link(config: dict[str, Any], timeout: float = 20) -> str:
-    """SSH to the Zero and report what is there, without touching the car."""
+    """SSH to the car Pi and report what is there, without touching the car."""
     ble = config["tesla_api"].get("ble", {})
     host, key_file = ble.get("ssh_host", ""), str(ble.get("key_file", ""))
     if not host:
-        raise ValueError("no Pi Zero SSH host set under Car connection")
+        raise ValueError("no car Pi SSH host set under Car connection")
     check = (
         "echo \"host: $(hostname) ($(hostname -I 2>/dev/null | cut -d' ' -f1))\"; "
         "command -v tesla-control >/dev/null && echo 'tesla-control: installed' || echo 'tesla-control: MISSING'; "
@@ -300,15 +300,15 @@ def zero_link(config: dict[str, Any], timeout: float = 20) -> str:
     try:
         proc = subprocess.run(["ssh", *ssh_options(), ssh_target(host), check], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise ValueError(f"no answer from {host} within {timeout} s. Is the Zero powered and on Wi-Fi?") from None
+        raise ValueError(f"no answer from {host} within {timeout} s. Is the car Pi powered and on Wi-Fi?") from None
     if proc.returncode != 0:
         err = proc.stderr.strip().splitlines()
-        raise ValueError(f"cannot reach {host}: {err[-1] if err else 'ssh failed'}. Is the Zero powered and on Wi-Fi? Has it finished its first boot?")
+        raise ValueError(f"cannot reach {host}: {err[-1] if err else 'ssh failed'}. Is the car Pi powered and on Wi-Fi? Has it finished its first boot?")
     return proc.stdout.strip()
 
 
 def ble_action(config: dict[str, Any], what: str) -> str:
-    """Run tesla-control on the Zero the same way the charger does, for setup checks."""
+    """Run tesla-control on the car Pi the same way the charger does, for setup checks."""
     if what == "link":
         return zero_link(config)
     if what not in BLE_ACTIONS:
@@ -331,11 +331,11 @@ def ble_action(config: dict[str, Any], what: str) -> str:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise ValueError(f"no answer within {timeout} s. Is the Zero on, within Bluetooth range of the car, and is the car awake?") from None
+        raise ValueError(f"no answer within {timeout} s. Is the car Pi on, within Bluetooth range of the car, and is the car awake?") from None
     out = (proc.stdout + "\n" + proc.stderr).strip()
     if proc.returncode != 0:
         raise ValueError(out[-500:] or f"tesla-control exited with {proc.returncode}")
-    return out[-500:] or {"reach": "the Zero can see the car", "pair": "request sent; tap your key card on the console", "test": "the paired key works"}[what]
+    return out[-500:] or {"reach": "the car Pi can see the car", "pair": "request sent; tap your key card on the console", "test": "the paired key works"}[what]
 
 
 def journal(lines: int = 150) -> list[str]:

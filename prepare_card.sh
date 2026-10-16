@@ -33,7 +33,7 @@ cp -r ./*.py ./*.sh ./*.txt ./*.md config.example.json live_watts.example.json i
 # Your config.json (VIN, token) if you have one, otherwise the template.
 cp "$([ -f config.json ] && echo config.json || echo config.example.json)" "$STAGE/app/config.json"
 rm -f "$STAGE/app/hotspot.txt" "$STAGE/app/weekly_report.txt"
-if [ -f zero/ble_ssh_key ]; then  # lets the charger reach the Pi Zero over SSH
+if [ -f zero/ble_ssh_key ]; then  # lets the charger reach the car Pi over SSH
   mkdir -p "$STAGE/app/zero"
   cp zero/ble_ssh_key zero/ble_ssh_key.pub "$STAGE/app/zero/"
 fi
@@ -119,7 +119,7 @@ echo "   dashboard:   https://${HOST:-raspberrypi}.local:8443   (about 5 minutes
 echo "   password:    ${PASSWORD}"
 echo
 echo " If it cannot reach that Wi-Fi for 8 minutes it starts its own hotspot:"
-echo "   Wi-Fi name:  shed-pi"
+echo "   Wi-Fi name:  ${HOST:-the Pi's hostname}"
 echo "   password:    ${HOTSPOT_PW}"
 echo "   dashboard:   https://10.42.0.1:8443    ssh ${USER_NAME}@10.42.0.1"
 echo

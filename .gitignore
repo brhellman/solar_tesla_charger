@@ -8,6 +8,7 @@ zero/private.pem
 zero/public.pem
 zero/known_hosts
 firstboot.conf
+.deploy_target
 .stamp
 certs/
 

@@ -3,7 +3,6 @@
     "name": "My shed",
     "latitude": 0.0,
     "longitude": 0.0,
-    "timezone": "America/New_York",
     "comment": "Set the shed's latitude/longitude in Settings > Site and hardware. Cloud backends refuse to command the car until it is within shed_radius_meters of this spot.",
     "forecast": true
   },
@@ -75,14 +74,14 @@
   },
   "tesla_api": {
     "backend": "dry_run",
-    "comment": "dry_run logs only. tessie is the easiest cloud backend. ble is fully local: tesla-control over Bluetooth, on this Pi or over SSH on a Pi Zero near the car (set ble.ssh_host). tesla_owner is legacy and Tesla may refuse it.",
+    "comment": "dry_run logs only. tessie is the easiest cloud backend. ble is fully local: tesla-control over Bluetooth, on this Pi or over SSH on a car Pi near the car (set ble.ssh_host). tesla_owner is legacy and Tesla may refuse it.",
     "tessie_token": "",
     "tesla_access_token": "",
     "ble": {
       "ssh_host": "pi@car-zero.local",
       "command": "tesla-control",
       "key_file": "/home/pi/tesla/private.pem",
-      "comment": "The Pi Zero next to the car, as set up by zero/prepare_zero_card.sh: USER@HOST from that script, and key_file is the path on the Zero. See BLUETOOTH.md."
+      "comment": "The car Pi next to the car, as set up by zero/prepare_zero_card.sh: USER@HOST from that script, and key_file is the path on the car Pi. See BLUETOOTH.md."
     }
   }
 }

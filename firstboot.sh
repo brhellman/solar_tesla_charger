@@ -64,7 +64,7 @@ for f in $KEEP; do
 done
 rm -rf "$KEEP_DIR"
 # config.json: keep every value the dashboard set, add new keys, and fill in
-# blanks with the card's defaults (for example the Pi Zero's address).
+# blanks with the card's defaults (for example the car Pi's address).
 if [ -f "$SRC/config.json" ] && [ -f "$DEST/config.json" ]; then
   python3 - "$DEST/config.json" "$SRC/config.json" <<'EOF'
 import json, sys

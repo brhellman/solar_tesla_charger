@@ -1,5 +1,5 @@
 #!/bin/bash
-# Pi Zero (car end): runs once, as root, on the first boot. cloud-init starts
+# Car Pi (the Bluetooth end): runs once, as root, on the first boot. cloud-init starts
 # it from the user-data that prepare_zero_card.sh wrote. Needs no internet.
 #
 # It installs tesla-control and the car key, hands the Bluetooth adapter to

@@ -1,10 +1,37 @@
 # Solar-only Tesla charging
 
-The car charges from the four 590 W panels and the two Eco-Worthy batteries, never from the grid. A Raspberry Pi 4 in the shed reads the Sungold 10K over its USB-B port. It raises, lowers, starts and stops the car's charge current to match the sun, within the battery policy you pick on the dashboard.
+Charge a Tesla from your own solar panels and battery bank, never from the grid. A Raspberry Pi reads your hybrid inverter and raises, lowers, starts and stops the car's charge current to match the sun, within a battery policy you pick on its dashboard. Everything runs on your own network: no cloud account is needed when the car is driven over Bluetooth.
+
+It suits a small off-grid or hybrid system with the car on a modest circuit (a 120 V or 240 V outlet fed by the inverter's AC output), where a car charging on its own would drain the battery or pull from the grid.
+
+## What you need
+
+| Part | Supported | Notes |
+|---|---|---|
+| Inverter | **SRNE** hybrid inverters over Modbus RTU on the USB/RS485 port, sold under many brands: **tested** on a Sungold SPH10K48P. Check that your model is an SRNE inside before buying anything | Settings → Inverter, protocol `srne` |
+| | **Voltronic / Axpert** style inverters (PI30 protocol: QPIGS over USB HID or RS232; MPP Solar and many others): should work, untested here | protocol `pi30` |
+| | **Anything Solar Assistant reads** (dozens of brands), over its local MQTT | `source.mode` = `solar_assistant` |
+| | Anything else that can write a small JSON file with PV, load, battery and grid numbers | see `live_watts.example.json` |
+| Battery | A 48 V class bank (LiFePO4 16S, 51.2 V nominal, is what the defaults assume) | Size and limits in Settings |
+| Car | Any Tesla that `tesla-control` supports, on a charger fed by the inverter's AC output (mobile connector or wall connector) | |
+| Car link | **Bluetooth (recommended, fully local):** a second Pi with built-in Bluetooth near the car (any Pi 3/4/Zero W/Zero 2 W), or the shed Pi itself if the car parks within about 10 m | `BLUETOOTH.md` |
+| | **Tessie** (cloud, easiest to start with) | Settings → Car connection |
+| Pi | A Raspberry Pi 4 (a 3B works) running Raspberry Pi OS, next to the inverter | `RASPBERRY_PI.md` |
+
+## Quick start
+
+1. Set up the inverter so the car can never be switched onto the grid: see **The grid rule** below. This is the real safety guarantee; the Pi is the backup.
+2. Install on the Pi: `bash install.sh` (or `prepare_card.sh` for a card that installs itself). It prints the dashboard address and password. See `RASPBERRY_PI.md`.
+3. On the dashboard, go through **Settings**: inverter protocol, site location, panels per PV input, battery bank, car circuit voltage and amp limit, then the car connection. The charger starts in `dry_run` (it logs what it would do and never touches the car) until you pick a real backend.
+4. For Bluetooth, set up the car Pi (`BLUETOOTH.md`) and pair its key from the dashboard.
+
+## Reference build
+
+The setup this was built and tested on: four 590 W panels (2.4 kW) on a Sungold SPH10K48P (an SRNE ASF48100U200-H) with its AC input on the grid, two 48 V 100 Ah LiFePO4 batteries, and a Tesla on the 120 V mobile connector (5-12 A) fed from the inverter's output. A Pi 4 reads the inverter over its USB-B port; a Pi 3B at the car runs `tesla-control` over Bluetooth. Menu numbers and quirks below are from that inverter; check your own inverter's manual for the matching settings.
 
 ## The grid rule: hardware first, software second
 
-The Sungold's AC input is wired to the grid, and the inverter is allowed to use it for the shed: when the battery gets low it switches the loads to the grid and may charge the battery from it. The rule is only that the *car* never charges from the grid. The Pi enforces that by watching the inverter's grid current: the moment grid power flows, for the loads or into the battery, the car is stopped. It starts again when the sun is back and the battery is above the minimum you set.
+In the reference build the inverter's AC input is wired to the grid, and the inverter is allowed to use it for the shed: when the battery gets low it switches the loads to the grid and may charge the battery from it. The rule is only that the *car* never charges from the grid. The Pi enforces that by watching the inverter's grid current: the moment grid power flows, for the loads or into the battery, the car is stopped. It starts again when the sun is back and the battery is above the minimum you set.
 
 Inverter settings that matter (the SPH 10K is an SRNE ASF48100U200-H under the paint; menu numbers are from its manual):
 
@@ -20,7 +47,7 @@ The Pi stops the car at once, without waiting out any cooldown, when any of thes
 - inverter data is more than 30 s old (cable unplugged, reader crashed)
 - the charger service is stopped
 
-The car must be plugged into a circuit fed by the Sungold's AC output. A utility receptacle charges from the grid no matter what the Pi does.
+The car must be plugged into a circuit fed by the inverter's AC output. A utility receptacle charges from the grid no matter what the Pi does.
 
 ## Long-term data
 
@@ -38,9 +65,9 @@ The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py 
 | `sungold_monitor.py`: reads the inverter (SRNE Modbus RTU at 9600 baud on the USB-B port, or Voltronic PI30 for other inverters), serves the dashboard on :8080 | Pi 4 in the shed, USB-B printer cable to the Sungold | LAN only |
 | `charger.py`: the control loop | Same Pi 4 | LAN only, plus the Tesla backend |
 | Tesla backend `tessie` | Tessie's cloud | Outbound HTTPS |
-| Tesla backend `ble` | `tesla-control` on a Pi Zero near the car, reached over SSH on your Wi-Fi | LAN + Bluetooth, no internet |
+| Tesla backend `ble` | `tesla-control` on a car Pi near the car, reached over SSH on your Wi-Fi | LAN + Bluetooth, no internet |
 
-Being on the same Wi-Fi as the car doesn't make a cloud backend local, because Tesla has no LAN API. Bluetooth is the only local path. See `BLUETOOTH.md` for switching to it later. After the Pi Zero is set up, it's a change in Settings → Car connection.
+Being on the same Wi-Fi as the car doesn't make a cloud backend local, because Tesla has no LAN API. Bluetooth is the only local path. See `BLUETOOTH.md` for switching to it later. After the car Pi is set up, it's a change in Settings → Car connection.
 
 ## Battery policy (Settings tab)
 
@@ -91,7 +118,7 @@ The 80% is meant for a car normally kept at 70%: a few extra percent from sun th
 - Updates: `./update.sh` from your computer. Pi tab › "Download backup" for the files a new card needs. What is installed shows in the footer of every tab as "build 143 (302ea18) 2026-10-13 06:40": the build number is the commit count, then the commit and its date, written by `update.sh`.
 - History: the Stats tab. Pick 7 days, 30 days, 3 months, a year or everything and it shows totals (PV per input, car, car-from-battery, grid, sun hours, peak, best day), a per-day or per-month bar chart, today's watts through the day, the hours the car was not charging and why, the charging sessions (length, max amps, kWh, from battery, policy, car SOC, why it ended), a table with each day's PV1, PV2, peak, sun hours, car, grid, lowest SOC, lowest voltage, max temperature and hours without data, and the latest events. Buttons download CSV for a spreadsheet: one row per day, the raw 5-minute rows, all sessions, all events. A text version of the last 7 days: `.venv/bin/python charger.py --report`.
 - Both PV inputs: the SRNE registers report PV1 and PV2 separately, so the Live tab shows both without any setting. (With the PI30 protocol the reader asks for the second MPPT with `QPIGS2`, Settings → Solar array; blank it if that inverter has one input.) Panel count, watts, tilt and direction per input live in the same section so the "% of rated" figure and the long-term numbers mean something.
-- Inverter protocol: Settings → Inverter. `srne` is the Sungold SPH / 10K (USB-B port, 9600 baud, Modbus address from the inverter's menu item 30, normally 1). `pi30` is for Voltronic-style inverters. The USB-B port is shared with the inverter's Wi-Fi dongle socket and RS485 port: use one of them, not two, or the two masters talk over each other and nothing answers.
+- Inverter protocol: Settings → Inverter. `srne` is for SRNE inverters such as the Sungold SPH (USB-B port, 9600 baud, Modbus address from the inverter's menu item 30, normally 1). `pi30` is for Voltronic-style inverters. The USB-B port is shared with the inverter's Wi-Fi dongle socket and RS485 port: use one of them, not two, or the two masters talk over each other and nothing answers.
 - Logs: the Logs tab (charger decisions and the system journal), or `journalctl -u solar-tesla -u sungold-monitor -f`.
 - The Pi itself: the Pi tab shows addresses, Wi-Fi signal, temperature and service health, and can join a Wi-Fi network, restart the services, reboot or shut down. If the Pi loses its Wi-Fi for 8 minutes it starts a fallback hotspot `shed-pi` (see `RASPBERRY_PI.md`).
 
@@ -105,7 +132,7 @@ The 80% is meant for a car normally kept at 70%: a few extra percent from sun th
 | `auth.json` | Salted hash of the dashboard password (mode 600) | app folder |
 | `hotspot.txt` | Password of the fallback hotspot (mode 600) | app folder |
 | `certs/` | The Pi's own certificate authority (`ca.*`, kept across updates, trusted once per phone) and the dashboard certificate it signs (re-issued when the Pi's name or addresses change) | app folder |
-| `zero/` | Pi Zero card tools and keys: `ble_ssh_key` (shed Pi → Zero SSH), `private.pem`/`public.pem` (car key, only on the Zero), `tesla-control` binary | your computer; only `ble_ssh_key` goes to the Pi 4 |
+| `zero/` | Car Pi card tools and keys: `ble_ssh_key` (shed Pi → car Pi SSH), `private.pem`/`public.pem` (car key, only on the car Pi), `tesla-control` binary | your computer; only `ble_ssh_key` goes to the Pi 4 |
 | `history.db` | Long-term history: one row per 5 minutes, an events table and the daily solar forecasts (SQLite); `history.db.bak` is a daily copy | app folder, kept across updates |
 | `forecast.json` | The latest forecast.solar answer, so the dashboard has it right after a reboot | app folder |
 | `controller_state.json` | Whether we started the car, so a restart doesn't lose track | app folder, written on change |
@@ -115,7 +142,7 @@ Anything local can feed the controller instead of the USB reader by writing `liv
 
 ## What this will not do
 
-- Fill a Tesla quickly. 2.4 kW of panels make about 8–11 kWh on a clear summer day and a fraction of that in December. At 120 V the car also spends a fixed few hundred watts running its own electronics, more in the cold.
+- Fill a Tesla quickly. The 2.4 kW reference array makes about 8–11 kWh on a clear summer day and a fraction of that in December. At 120 V the car also spends a fixed few hundred watts running its own electronics, more in the cold.
 - Protect you if the car is plugged into a utility outlet.
 
 ## Tests

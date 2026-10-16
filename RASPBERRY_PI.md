@@ -5,7 +5,7 @@ The Pi 4 lives in the shed, close enough to the Sungold for a USB-A to USB-B pri
 ## 1. Card and first boot
 
 1. In Raspberry Pi Imager, choose **Raspberry Pi OS Lite (64-bit)**.
-2. In the settings gear, set the hostname `shed-pi`, a user and password, your Wi-Fi, SSH on, and the timezone America/New_York.
+2. In the settings gear, set the hostname `shed-pi`, a user and password, your Wi-Fi, SSH on, and your timezone.
 3. Boot it and plug the USB-B cable from the Sungold into the Pi.
 
 ## 2. Inverter settings (on the Sungold's own panel)

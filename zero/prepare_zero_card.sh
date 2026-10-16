@@ -1,11 +1,11 @@
 #!/bin/bash
-# Prepare the Pi Zero's SD card (the Bluetooth end next to the car) so it sets
+# Prepare the car Pi's SD card (the Bluetooth end next to the car) so it sets
 # itself up on first boot. Run from your computer, after writing a plain
 # Raspberry Pi OS Lite image to the card (see BLUETOOTH.md).
 #
 #   bash zero/prepare_zero_card.sh /run/media/$USER/bootfs "WIFI_NAME" "WIFI_PASSWORD" [user] [hostname]
 #
-# Needs: zero/tesla-control (cross-compiled for the Zero), zero/private.pem and
+# Needs: zero/tesla-control (cross-compiled for the car Pi), zero/private.pem and
 # zero/public.pem (car key), zero/ble_ssh_key.pub (the shed Pi's key). Makes
 # the hotspot password on the first run and keeps it after that.
 
@@ -100,7 +100,7 @@ sync
 
 echo
 echo "================================================================"
-echo " Zero card is ready. Put it in the Pi Zero near the car and power it up."
+echo " Car Pi card is ready. Put it in the Pi near the car and power it up."
 echo
 echo "   user:       ${USER_NAME}        hostname: ${HOST}.local"
 echo "   Wi-Fi:      ${WIFI_SSID}"

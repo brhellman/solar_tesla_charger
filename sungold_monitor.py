@@ -943,12 +943,12 @@ HTML = """<!doctype html>
       </form>
     </div>
     <div class="panel" style="margin-top:0.75rem">
-      <div class="k">Bluetooth via the Pi Zero</div>
-      <p class="hint">Uses the VIN, SSH host and key path saved above. Pairing enrolls the Zero's key in the car:
+      <div class="k">Bluetooth via the car Pi</div>
+      <p class="hint">Uses the VIN, SSH host and key path saved above. Pairing enrolls the car Pi's key in the car:
       press it standing at the car, then tap your key card on the center console when the screen asks. Do this once.</p>
       <div class="actions">
-        <button class="btn ghost" type="button" onclick="ble('link', 'Check the SSH link to the Zero? This does not touch the car.')">Test connection to the Zero</button>
-        <button class="btn ghost" type="button" onclick="ble('reach', 'Ask the Zero to find the car over Bluetooth?')">Find the car</button>
+        <button class="btn ghost" type="button" onclick="ble('link', 'Check the SSH link to the car Pi? This does not touch the car.')">Test connection to the car Pi</button>
+        <button class="btn ghost" type="button" onclick="ble('reach', 'Ask the car Pi to find the car over Bluetooth?')">Find the car</button>
         <button class="btn ghost" type="button" onclick="ble('pair', 'Send the pairing request now? Have your key card ready at the center console.')">Pair with car</button>
         <button class="btn ghost" type="button" onclick="ble('test', 'Send a harmless ping with the paired key?')">Test paired key</button>
       </div>
@@ -1483,7 +1483,7 @@ async function loadLogs() {
 async function loadPi() {
   const p = await getJSON('/api/pi');
   const w = p.wifi || {};
-  const wifi = w.hotspot ? 'FALLBACK HOTSPOT shed-pi' : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
+  const wifi = w.hotspot ? 'FALLBACK HOTSPOT ' + ((p.hotspot && p.hotspot.ssid) || '') : (w.ssid ? w.ssid + (w.signal != null ? ' \\u00b7 ' + w.signal + ' %' : '') : (w.available ? 'not connected' : 'n/a'));
   const cpu = p.cpu_temp != null ? fahr(p.cpu_temp) + ' \\u00b0F' : 'n/a';
   const rows = [
     ['Hostname', p.hostname + '.local'], ['Software', p.version || 'unknown'], ['Addresses', (p.addresses || []).join(', ') || 'none'],

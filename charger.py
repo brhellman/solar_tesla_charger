@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Solar-only Tesla charge controller for a small shed array.
+"""Solar-only Tesla charge controller for a small solar + battery system.
 
-Sized for the reference build:
-  4 x 590 W south-facing panels (2360 W DC)
-  Sungold 10 kW 48 V inverter, grid connected on its AC input
-  2 x Eco-Worthy 48 V 100 Ah LiFePO4 batteries
-  a Tesla on a 120 V mobile connector fed by the inverter's AC output
+Built on a hybrid inverter (grid connected on its AC input or off grid) with a
+48 V battery bank, and a Tesla on a circuit fed by the inverter's AC output.
+The array, battery and car circuit are set in config.json / the dashboard.
 
 The car is the controllable load. This loop raises or lowers charging amps
 so the car draw stays inside what the sun (and, by policy, the battery) can
@@ -15,7 +13,7 @@ battery reaches its floor, or the inverter data goes stale.
 Every input is local: sungold_monitor.py on this Pi writes live_watts.json
 to tmpfs, or Solar Assistant publishes MQTT on the LAN. The only internet
 call is a cloud Tesla backend (Tessie or Tesla). The ble backend replaces
-that with Bluetooth from this Pi or from a Pi Zero next to the car.
+that with Bluetooth from this Pi or from a car Pi next to the car.
 """
 
 from __future__ import annotations
@@ -419,7 +417,7 @@ class Tesla:
             requests.post(f"{base}/{command}", headers=headers, json={}, timeout=CLOUD_TIMEOUT).raise_for_status()
         return f"owner-api {decision.action} {decision.amps}A ok"
 
-    # Bluetooth: Tesla's own tesla-control, on this Pi or over SSH on a Pi Zero
+    # Bluetooth: Tesla's own tesla-control, on this Pi or over SSH on a car Pi
     # parked near the car. No internet, and it works when the internet is down.
 
     def _ble_argv(self, *args: str) -> list[str]:
@@ -765,7 +763,7 @@ class Controller:
         return json.dumps([config["tesla"], config["tesla_api"]], sort_keys=True)
 
     def check_zero(self) -> None:
-        """ble backend: is the Pi Zero answering SSH? Shown on the Live tab as the car note."""
+        """ble backend: is the car Pi answering SSH? Shown on the Live tab as the car note."""
         state = self.state
         ble = self.config["tesla_api"].get("ble", {})
         if not ble.get("ssh_host"):

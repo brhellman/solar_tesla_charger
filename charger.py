@@ -64,6 +64,7 @@ CLOUD_TIMEOUT = 25
 BLE_TIMEOUT = 40
 BLE_COMMAND_TIMEOUT = 15  # seconds tesla-control waits for the car's answer to one command
 BLE_WAKE_SECONDS = 60  # how long a limit change waits for a sleeping car to come up
+BLE_START_WAKE_SECONDS = 300  # at most one wake per this long for a start that finds the car asleep
 # Bonus tier: a probe (one more amp) is allowed while the shed battery is being drained by
 # less than this, and not within this long of the last step down.
 BONUS_PROBE_DRAIN_WATTS = 30
@@ -328,6 +329,7 @@ class Tesla:
         self.backend = self.api["backend"]
         self.vin = config["tesla"]["vin"]
         self._vehicle_id: int | None = None
+        self._last_start_wake = 0.0
 
     @property
     def live(self) -> bool:
@@ -463,6 +465,25 @@ class Tesla:
         }[decision.action]
         if decision.action == "limit":
             self._ble_wake()
+        try:
+            self._ble_steps(steps)
+        except RuntimeError as exc:
+            # The car sleeps a while after a stop, and a sleeping car answers no start ("Couldn't
+            # verify success"), so a start on a cloudy afternoon failed until someone opened the app.
+            # Wake it and try once more; at most one wake per BLE_START_WAKE_SECONDS.
+            if (decision.action != "start" or "verify success" not in str(exc)
+                    or time.time() - self._last_start_wake < BLE_START_WAKE_SECONDS):
+                raise
+            self._last_start_wake = time.time()
+            log(f"car asleep at start ({str(exc)[:80]}); waking it")
+            self._ble_wake()
+            self._ble_steps(steps)
+        where = ble.get("ssh_host") or "this Pi"
+        if decision.action == "limit":
+            return f"ble via {where} limit {decision.limit}% ok"
+        return f"ble via {where} {decision.action} {decision.amps}A ok"
+
+    def _ble_steps(self, steps: list[list[str]]) -> None:
         for step in steps:
             proc = subprocess.run(self._ble_argv(*step), capture_output=True, text=True, timeout=BLE_TIMEOUT)
             if proc.returncode != 0:
@@ -471,10 +492,6 @@ class Tesla:
                 if any(word in out for word in ("already", "is_charging", "not_charging")):
                     continue
                 raise RuntimeError(f"tesla-control {step[0]}: {out[-200:]}")
-        where = ble.get("ssh_host") or "this Pi"
-        if decision.action == "limit":
-            return f"ble via {where} limit {decision.limit}% ok"
-        return f"ble via {where} {decision.action} {decision.amps}A ok"
 
     # What the car says about itself, without waking it.
 

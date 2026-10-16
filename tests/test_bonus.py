@@ -301,6 +301,56 @@ def test_wake_when_policy_would_charge() -> None:
     assert woke == [1, 1]
 
 
+def test_start_wakes_a_sleeping_car() -> None:
+    """A start that finds the car asleep wakes it and tries again, at most once per 5 min."""
+    import subprocess
+    from types import SimpleNamespace
+    cfg = json.loads(json.dumps(CONFIG))
+    cfg["tesla_api"]["backend"] = "ble"
+    cfg["tesla_api"]["ble"] = {"key_file": "k"}
+    cfg["tesla"]["vin"] = "5YJTEST"
+    tesla = charger.Tesla(cfg)
+    car = {"awake": False, "calls": []}
+
+    def run(argv, **_kw):
+        cmd = argv[argv.index("-command-timeout") + 2]
+        car["calls"].append(cmd)
+        if cmd == "wake":
+            car["awake"] = True
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if car["awake"]:
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="Couldn't verify success: context deadline exceeded")
+
+    real_run, real_sleep = subprocess.run, charger.time.sleep
+    subprocess.run, charger.time.sleep = run, lambda _s: None
+    try:
+        start = charger.Decision("start", 10, 0.0, "test", "start")
+        assert "start 10A ok" in tesla.apply(start)
+        assert car["calls"] == ["charging-set-amps", "wake", "state", "charging-set-amps", "charging-start"], car["calls"]
+        # Asleep again within 5 min: no second wake, the failure goes up to the retry timer.
+        car["awake"], car["calls"] = False, []
+        try:
+            tesla.apply(start)
+            raise AssertionError("start should fail")
+        except RuntimeError as exc:
+            assert "verify success" in str(exc)
+        assert car["calls"] == ["charging-set-amps"], car["calls"]
+        # A car that is not here at all is not woken.
+        tesla._last_start_wake = 0.0
+        car["calls"] = []
+        subprocess.run = lambda argv, **_kw: (car["calls"].append("x"),
+                                               SimpleNamespace(returncode=1, stdout="", stderr="context deadline exceeded"))[1]
+        try:
+            tesla.apply(start)
+            raise AssertionError("start should fail")
+        except RuntimeError:
+            pass
+        assert car["calls"] == ["x"], car["calls"]
+    finally:
+        subprocess.run, charger.time.sleep = real_run, real_sleep
+
+
 def test_settings_rules() -> None:
     try:
         settings(bonus_car_limit=60, car_limit_normal=70)

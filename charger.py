@@ -913,6 +913,17 @@ class Controller:
             self._end_bonus(now, "car away")
         state.save()
 
+    def car_unplugged(self, now: float) -> None:
+        state = self.state
+        state.car_ready, state.last_error, state.last_car_refresh = False, "", now
+        state.car_note = "disconnected" + (f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_soc is not None and state.car_limit
+                                           else f", {state.car_soc:.0f}%" if state.car_soc is not None else "")
+        log("car says its cable is disconnected; waiting for it to be plugged in")
+        self.event("car", "car says its cable is disconnected", action="cleared", reason="car disconnected")
+        if state.bonus:
+            self._end_bonus(now, "car unplugged")
+        state.save()
+
     def _wake_due(self, now: float) -> bool:
         """Wake the car for a state query: hourly, only when the policy would start charging it and
         it is here but not known to be plugged in and charging (or is at its limit)."""
@@ -945,9 +956,10 @@ class Controller:
                 # does not wake a sleeping car; it just fails, which still proves the car is here.
                 interval = 3600
             else:
-                # Unplugged, stopped or away: every 30 min, but every 5 min while there is sun to use,
-                # so a car plugged in at noon is not ignored for half an hour.
-                interval = 300 if self._start_worthy() else 1800
+                # Unplugged, stopped or away: every 30 min, but every 5 min while the policy would
+                # charge it (sun to use, or the battery in reserve/drain), so a car plugged in at
+                # noon is not ignored for half an hour.
+                interval = 300 if self._start_worthy() or self._would_start(now) else 1800
         wake = False
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
@@ -1046,6 +1058,10 @@ class Controller:
                        action=decision.action, amps=decision.amps, reason=decision.reason, ok=False, error=state.last_error)
             if self._no_contact(state.last_error):
                 self.car_away(now, state.last_error)
+            elif "execute command: disconnected" in state.last_error and not state.charging:
+                # The car answered: its cable is out. Stop asking every 30 s; the car checks
+                # (every 5 min while the policy would charge it) notice when it is plugged back in.
+                self.car_unplugged(now)
             elif state.bonus and decision.action == "start":
                 # A bonus trial start needs no visible sun, so a car that does not answer would be
                 # tried every 30 s all afternoon. Give up for a while and ask the car what it is doing.

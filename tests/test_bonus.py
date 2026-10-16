@@ -301,6 +301,32 @@ def test_wake_when_policy_would_charge() -> None:
     assert woke == [1, 1]
 
 
+def test_unplugged_car_is_not_retried() -> None:
+    """A start the car refuses because its cable is out marks it unplugged instead of retrying every 30 s,
+    and in reserve mode the car is asked again every 5 min, not 30."""
+    c = controller()
+    c.settings = settings(battery_assist_watts=1000)
+    st = c.state
+    st.car_note, st.car_ready, st.car_soc, st.car_limit = "stopped, 44% of 70%", True, 44, 70
+    c.tesla.backend = "ble"
+    c.tesla.apply = lambda d: (_ for _ in ()).throw(
+        RuntimeError("tesla-control charging-start: Failed to execute command: car could not execute command: disconnected"))
+    r = c.command(charger.Decision("start", 10, 0.0, "test", "start"), NOON)
+    assert r.startswith("COMMAND FAILED") and not st.car_ready and st.car_note == "disconnected, 44% of 70%", st.car_note
+    assert not st.last_error  # no "waiting to retry" loop
+    assert charger.decide(plant(0, 0, soc=60, pv=300), st, CONFIG, c.settings, deque(), NOON + 30).tag == "car"
+    # Plugged back in: the next car check (5 min with the battery able to help, little sun) finds it.
+    c.check_zero = lambda: None
+    c.tesla.wake = lambda: None
+    c.last_plant = plant(0, 0, soc=60, pv=300)
+    asked = []
+    c.tesla.snapshot = lambda: asked.append(1) or {"charging_state": "Stopped", "amps": 0, "soc": 44, "limit": 70}
+    c.refresh_car(NOON + 200)
+    assert not asked
+    c.refresh_car(NOON + 301)
+    assert asked and st.car_ready and st.car_note.startswith("stopped"), st.car_note
+
+
 def test_start_wakes_a_sleeping_car() -> None:
     """A start that finds the car asleep wakes it and tries again, at most once per 5 min."""
     import subprocess

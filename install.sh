@@ -76,6 +76,9 @@ if [ -f /etc/avahi/avahi-daemon.conf ]; then
   sudo systemctl restart avahi-daemon 2>/dev/null || true
 fi
 
+step "Automatic security updates (reboots at 03:30 only when an update needs it)"
+sudo ./auto_updates.sh 03:30 || echo "skipped (no internet?); run again later: sudo ./auto_updates.sh"
+
 step "Hardware watchdog (the Pi reboots itself if the kernel ever locks up)"
 NEED_REBOOT=""
 for boot_cfg in /boot/firmware/config.txt /boot/config.txt; do

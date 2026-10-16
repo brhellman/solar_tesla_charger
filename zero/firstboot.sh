@@ -117,6 +117,10 @@ if [ -n "$HOTSPOT_PW" ] && command -v nmcli >/dev/null; then
   fi
 fi
 
+echo "--- automatic security updates (reboots at 03:00 only when an update needs it)"
+# Needs the internet the first time; offline it is skipped, run it later over SSH.
+bash "$SRC/auto_updates.sh" 03:00 || echo "auto updates skipped; later: sudo bash $SRC/auto_updates.sh 03:00"
+
 echo "--- done"
 systemctl disable solar-firstboot.service 2>/dev/null
 rm -f "$SRC/private.pem"   # the car key now lives only in $HOME_DIR/tesla

@@ -127,7 +127,7 @@ class Decision:
 # What the Pi knows about one car. The car on the plug keeps these in ControllerState itself;
 # the other cars' copies wait in ControllerState.others until one of them is plugged in.
 PER_CAR = ("car_ready", "car_note", "car_soc", "car_limit", "car_soc_time", "car_limit_wanted", "car_limit_sent",
-           "limit_tries", "last_limit_try", "other_circuit", "car_max_amps", "car_volts", "last_wake")
+           "limit_tries", "last_limit_try", "other_circuit", "car_max_amps", "car_volts", "last_wake", "amps_sent")
 
 
 @dataclass
@@ -165,6 +165,9 @@ class ControllerState:
     car_max_amps: int = 0  # the most the plug the car is on allows (its pilot current)
     car_volts: float = 0.0
     fast: bool = False  # a dashboard fast charge is running (FAST_PATH)
+    # The charge amps the Pi last gave this car. A Tesla keeps them for the place it is parked, house plug
+    # included, so a car that still asks for exactly these on a bigger plug is set to that plug's maximum.
+    amps_sent: int = 0
     # Two cars, one outlet: car_vin is the car on the plug (or last seen there), others the rest by VIN.
     car_vin: str = ""
     others: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -174,7 +177,7 @@ class ControllerState:
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
                "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
                "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent",
-               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others")
+               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others", "amps_sent")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -531,6 +534,7 @@ class Tesla:
         return {
             "charging_state": charge.get("charging_state"),
             "amps": charge.get("charge_current_request") or charge.get("charger_actual_current") or 0,
+            "request_amps": charge.get("charge_current_request") or 0,
             "actual_amps": charge.get("charger_actual_current") or 0,
             "volts": charge.get("charger_voltage") or 0,
             "max_amps": charge.get("charger_pilot_current") or charge.get("charge_current_request_max") or 0,
@@ -556,6 +560,7 @@ class Tesla:
         return {
             "charging_state": charging_state,
             "amps": charge.get("chargerActualCurrent") or charge.get("chargeCurrentRequest") or 0,
+            "request_amps": charge.get("chargeCurrentRequest") or 0,
             "actual_amps": charge.get("chargerActualCurrent") or 0,
             "volts": charge.get("chargerVoltage") or 0,
             "max_amps": charge.get("chargerPilotCurrent") or charge.get("chargeCurrentRequestMax") or 0,
@@ -882,10 +887,67 @@ class Controller:
             if charging_state == "Disconnected":
                 continue
             if self._circuit_mismatch(snap) and not state.car_note.startswith(("disconnected", "away")):
-                continue  # plugged into a house circuit, while the car we know may still be on the shed plug
+                # Plugged into a house circuit, while the car we know may still be on the shed plug.
+                saved["amps_sent"] = self._restore_house_amps(tesla, snap, int(saved.get("amps_sent") or 0), car["name"])
+                state.save()
+                continue
             self.switch_car(vin, now, f"it says {charging_state.lower()}")
             self._apply_snapshot(snap, now)
             return
+
+    def check_parked_cars(self, now: float, force: bool) -> None:
+        """A car off the shed plug whose amps the Pi lowered may be charging on a house circuit at those
+        few amps. Ask it every 30 min (and on Check car), without waking it: a car that is charging is awake."""
+        state = self.state
+        if len(self.cars) < 2 or not self.tesla.live or state.car_note.startswith("zero offline"):
+            return
+        for car in self.cars:
+            saved = state.others.get(car["vin"])
+            if car["vin"] == state.car_vin or not saved or not saved.get("amps_sent"):
+                continue
+            if not force and now - float(saved.get("last_parked_check") or 0) < 1800:
+                continue
+            saved["last_parked_check"] = now
+            state.save()
+            tesla = Tesla(self.config, car["vin"])
+            try:
+                snap = tesla.snapshot()
+            except Exception as exc:
+                if not self._no_contact(str(exc)) and "verify success" not in str(exc):
+                    log(f"{car['name']} state skipped: {exc}")
+                continue
+            if snap is None:
+                continue
+            charging_state = snap["charging_state"] or "?"
+            if snap.get("soc") is not None:
+                saved.update(car_soc=snap["soc"], car_limit=snap.get("limit"), car_soc_time=now)
+            saved["car_note"] = self._note(charging_state, saved.get("car_soc"), saved.get("car_limit"))
+            if charging_state != "Disconnected" and self._circuit_mismatch(snap):
+                saved["amps_sent"] = self._restore_house_amps(tesla, snap, int(saved["amps_sent"]), car["name"])
+            state.save()
+
+    def _restore_house_amps(self, tesla: Tesla, snap: dict[str, Any], amps_sent: int, name: str) -> int:
+        """A Tesla keeps the charge amps it was last given at the place it is parked, and the shed
+        outlet and a house plug are the same place. So after a solar session at 7 A on the shed, it
+        would charge at 7 A on a 32 A house circuit too. When a car on another circuit asks for exactly
+        the amps the Pi last set and its plug allows more, set the plug's maximum, once. Amps chosen in
+        the app are left alone. Returns the amps the Pi is still answerable for (0 = none)."""
+        pilot, request = int(snap.get("max_amps") or 0), int(snap.get("request_amps") or 0)
+        if not amps_sent or not request:
+            return amps_sent
+        if request != amps_sent:
+            return 0  # changed since in the app or by the car: not ours
+        if pilot <= request:
+            return amps_sent
+        try:
+            result = tesla.apply(Decision("set", pilot, 0, f"plug allows {pilot} A", "house"))
+        except Exception as exc:
+            log(f"{name}: could not set the house circuit amps back to {pilot} A: {exc}")
+            return amps_sent
+        log(f"{name} is on another circuit asking for the {request} A the Pi set at the shed; set {pilot} A, the plug's maximum ({result})")
+        self.event("command", f"{name}: set {pilot} A, the house plug's maximum (it still had the shed's {request} A)",
+                   action="house_amps", amps=pilot, car_amps=request, car=name, ok=True)
+        return 0
 
     @staticmethod
     def _note(charging_state: str, soc: float | None, limit: int | None) -> str:
@@ -1074,7 +1136,8 @@ class Controller:
             return False
         probe = ControllerState(**{k: getattr(state, k) for k in state.PERSIST})
         for k, v in (car or {}).items():
-            setattr(probe, k, v)
+            if k in PER_CAR:
+                setattr(probe, k, v)
         if probe.car_soc is not None and probe.car_soc >= car_limit(probe, self.settings):
             return False
         probe.car_ready, probe.charging, probe.amps = True, False, 0
@@ -1100,6 +1163,7 @@ class Controller:
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
             interval, wake = 0, True
+        self.check_parked_cars(now, force=wake)
         if now - state.last_car_refresh < interval:
             return
         state.last_car_refresh = now
@@ -1140,6 +1204,8 @@ class Controller:
             state.save()
         state.car_note = self._note(charging_state, state.car_soc, state.car_limit)
         self._check_circuit(charging_state, snap, now)
+        if state.other_circuit and not state.fast:
+            state.amps_sent = self._restore_house_amps(self.tesla, snap, state.amps_sent, self.car_name())
         state.save()
         if state.other_circuit and not state.fast:
             if state.charging:
@@ -1267,6 +1333,8 @@ class Controller:
         if decision.action == "limit":
             state.car_limit_sent = state.car_limit = decision.limit
             state.last_limit_try, state.limit_tries = now, 0
+            if decision.amps:
+                state.amps_sent = decision.amps
             if decision.amps and state.charging:
                 state.amps = decision.amps
             if decision.tag == "bonus":
@@ -1275,7 +1343,7 @@ class Controller:
             state.save()
             return result
         if decision.action == "start":
-            state.charging, state.amps = True, decision.amps
+            state.charging, state.amps, state.amps_sent = True, decision.amps, decision.amps
             state.last_start_stop = state.last_amp_change = now
         elif decision.action == "stop":
             state.charging, state.amps = False, 0
@@ -1285,7 +1353,7 @@ class Controller:
         elif decision.action == "set":
             if decision.amps < state.amps:
                 state.last_amp_down = now
-            state.amps, state.last_amp_change = decision.amps, now
+            state.amps, state.last_amp_change, state.amps_sent = decision.amps, now, decision.amps
         state.save()
         return result
 

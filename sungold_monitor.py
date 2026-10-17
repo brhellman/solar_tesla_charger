@@ -958,14 +958,8 @@ HTML = """<!doctype html>
       </form>
     </div>
     <div class="panel" style="margin-top:0.75rem">
-      <form id="sysform" onsubmit="saveSystem(event)">
-        <div id="sysfields"></div>
-        <div class="row" style="align-items:center"><button class="btn" type="submit">Save system settings</button><span id="sysmsg"></span></div>
-      </form>
-    </div>
-    <div class="panel" style="margin-top:0.75rem">
-      <div class="k">Bluetooth via the car Pi</div>
-      <p class="hint">Uses the VIN, SSH host and key path saved above. Pairing enrolls the car Pi's key in the car:
+      <div class="k" id="pairing">Pair a car (Bluetooth via the car Pi)</div>
+      <p class="hint">Uses the VIN, SSH host and key path saved under Car connection below. Pairing enrolls the car Pi's key in the car:
       press it standing at the car, then tap your key card on the center console when the screen asks. Do this once per car.</p>
       <label id="blecar-row" style="display:none">Car <select id="blecar"><option value="1">first car</option><option value="2">second car</option></select></label>
       <div class="actions">
@@ -975,6 +969,12 @@ HTML = """<!doctype html>
         <button class="btn ghost" type="button" onclick="ble('test', 'Send a harmless ping with the paired key?')">Test paired key</button>
       </div>
       <pre id="blemsg" style="margin-top:0.6rem; max-height:30vh; display:none"></pre>
+    </div>
+    <div class="panel" style="margin-top:0.75rem">
+      <form id="sysform" onsubmit="saveSystem(event)">
+        <div id="sysfields"></div>
+        <div class="row" style="align-items:center"><button class="btn" type="submit">Save system settings</button><span id="sysmsg"></span></div>
+      </form>
     </div>
     <div class="panel" style="margin-top:0.75rem">
       <form onsubmit="changePassword(event)">

@@ -53,7 +53,7 @@ On the shed Pi's dashboard, **Settings → Car connection**, set the SSH host to
 3. **Test paired key**: a harmless ping. If it answers, pairing worked.
 4. Set "How the Pi commands the car" to **Bluetooth via tesla-control** and save. The charger switches within 10 seconds. Switching back to Tessie works the same way.
 
-A second car on the same outlet: enter its VIN under Car connection and save, pick it in the **Car** box of the Bluetooth panel, and do steps 1-3 again standing at that car. Both cars use the same car Pi key.
+A second car on the same outlet: enter its VIN under Car connection and save, pick it in the **Car** box of the "Pair a car" panel (Settings, above the system settings), and do steps 1-3 again standing at that car. Both cars use the same car Pi key.
 
 With Bluetooth, the "only at shed" GPS check isn't used, because the car can't be reached over Bluetooth unless it's parked there.
 

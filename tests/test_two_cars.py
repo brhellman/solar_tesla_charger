@@ -139,54 +139,58 @@ def test_one_car_never_probes_and_upgrade_keeps_the_car() -> None:
     assert c2.state.car_vin == VIN1 and c2.state.car_soc == 66, c2.state
 
 
-def test_house_plug_gets_its_amps_back_after_a_shed_session() -> None:
+def test_house_plug_charges_at_full_amps() -> None:
     """The white car charged from the sun at 7 A on the shed; on the 32 A house plug it still asks for 7 A."""
-    c = controller({VIN1: snap("Disconnected", pilot=0), VIN2: snap("Disconnected", pilot=0)},
+    c = controller({VIN1: snap("Disconnected", pilot=0), VIN2: snap("Charging", amps=7, volts=240, pilot=32, soc=45)},
                    car_vin=VIN2, car_note="stopped, 40% of 70%", car_ready=True)
     c.tesla = FakeTesla(c.config, VIN2)
-    c.command(charger.Decision("start", 7, 0, "sun", "start"), NOON)
-    assert c.state.amps_sent == 7
-    c.command(charger.Decision("stop", 0, 0, "dusk", "stop"), NOON + 3600)
-    FakeTesla.sent = []
-    FakeTesla.answers[VIN2] = snap("Charging", amps=7, volts=240, pilot=32, soc=45)
-    c.state.last_car_refresh = 0
-    c.refresh_car(NOON + 7200)
+    c.refresh_car(NOON)
     assert c.state.other_circuit and not c.state.charging, c.state
     assert FakeTesla.sent == [(VIN2, "set", 32)], FakeTesla.sent
-    assert c.state.amps_sent == 0
-    # Asked once only: next time it is the car's (or the owner's) business.
+    # Once per plug-in: amps lowered in the app afterwards are the owner's business.
     FakeTesla.sent = []
+    FakeTesla.answers[VIN2] = snap("Charging", amps=16, volts=240, pilot=32)
     c.state.last_car_refresh = 0
-    c.refresh_car(NOON + 7500)
+    c.refresh_car(NOON + 300)
     assert not FakeTesla.sent, FakeTesla.sent
+    # Unplugged and plugged in again: full amps again.
+    FakeTesla.answers[VIN2] = snap("Disconnected", pilot=0)
+    c.state.last_car_refresh = 0
+    c.refresh_car(NOON + 600)
+    assert not c.state.full_amps_done
+    FakeTesla.answers[VIN2] = snap("Stopped", pilot=32, request=12)
+    c.state.last_car_refresh = 0
+    c.refresh_car(NOON + 900)
+    assert FakeTesla.sent == [(VIN2, "set", 32)], FakeTesla.sent
 
 
-def test_amps_chosen_in_the_app_are_left_alone() -> None:
-    c = controller({VIN1: snap("Charging", amps=16, volts=240, pilot=32)}, two=False, amps_sent=7,
-                   car_note="stopped, 40% of 70%", car_ready=True)
+def test_full_amps_already_is_not_touched() -> None:
+    c = controller({VIN1: snap("Charging", amps=32, volts=240, pilot=32)}, two=False, car_note="stopped, 40% of 70%", car_ready=True)
     c.refresh_car(NOON)
-    assert c.state.other_circuit and not FakeTesla.sent and c.state.amps_sent == 0, (FakeTesla.sent, c.state.amps_sent)
+    assert c.state.other_circuit and not FakeTesla.sent and c.state.full_amps_done
 
 
 def test_parked_car_on_the_house_plug_is_checked_without_waking() -> None:
     """Black car on the shed plug, white car charging on the house circuit at the shed's old 7 A."""
     c = controller({VIN1: snap("Stopped", soc=50), VIN2: snap("Charging", amps=7, volts=240, pilot=32)},
                    car_note="stopped, 50% of 70%", car_ready=True, car_soc=50)
-    c.state.others[VIN2] = {"amps_sent": 7, "car_note": "disconnected, 40% of 70%"}
+    c.state.others[VIN2] = {"car_note": "disconnected, 40% of 70%"}
     c.refresh_car(NOON)
     assert c.state.car_vin == VIN1, "the house car must not take the shed plug"
     assert FakeTesla.sent == [(VIN2, "set", 32)] and VIN2 not in FakeTesla.woke, (FakeTesla.sent, FakeTesla.woke)
-    assert c.state.others[VIN2]["amps_sent"] == 0 and c.state.others[VIN2]["car_note"].startswith("charging")
-    # A car whose amps the Pi never touched is not asked at all.
+    assert c.state.others[VIN2]["full_amps_done"] and c.state.others[VIN2]["car_note"].startswith("charging")
+    # Done for this plug-in: not asked again.
     FakeTesla.asked = []
     c.state.last_car_refresh = NOON + 3000
     c.refresh_car(NOON + 3600)
     assert VIN2 not in FakeTesla.asked, FakeTesla.asked
-    # And asleep: not woken, tried again in 30 min.
-    c.state.others[VIN2].update(amps_sent=7, last_parked_check=0)
+    # Asleep: not woken, tried again in 30 min.
+    c.state.others[VIN2].update(full_amps_done=False, last_parked_check=0)
     FakeTesla.answers[VIN2] = ASLEEP
     c.refresh_car(NOON + 4000)
-    assert VIN2 not in FakeTesla.woke and c.state.others[VIN2]["amps_sent"] == 7
+    assert VIN2 not in FakeTesla.woke and not c.state.others[VIN2]["full_amps_done"]
+    # The shed plug itself is still held to the sun: no full-amps command for the car on it.
+    assert all(v != VIN1 for v, *_ in FakeTesla.sent), FakeTesla.sent
 
 
 if __name__ == "__main__":

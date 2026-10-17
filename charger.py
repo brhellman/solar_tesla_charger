@@ -37,6 +37,7 @@ import history
 from common import (
     CHECK_CAR_PATH,
     CONTROLLER_STATE_PATH,
+    FAST_PATH,
     HERE,
     LOG_PATH,
     PAUSE_PATH,
@@ -151,12 +152,19 @@ class ControllerState:
     limit_tries: int = 0  # failed limit changes today
     last_amp_down: float = 0.0  # when amps last went down (a bonus probe waits a while after that)
     last_wake: float = 0.0  # when we last woke the car just to ask it what it is doing
+    # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
+    # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
+    other_circuit: str = ""
+    car_max_amps: int = 0  # the most the plug the car is on allows (its pilot current)
+    car_volts: float = 0.0
+    fast: bool = False  # a dashboard fast charge is running (FAST_PATH)
 
     # car_ready/car_note too: a restart must not forget that the car said "complete"
     # and start sending commands to a full, sleeping car.
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
                "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
-               "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent")
+               "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent",
+               "other_circuit", "car_max_amps", "car_volts", "fast")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -504,6 +512,9 @@ class Tesla:
         return {
             "charging_state": charge.get("charging_state"),
             "amps": charge.get("charge_current_request") or charge.get("charger_actual_current") or 0,
+            "actual_amps": charge.get("charger_actual_current") or 0,
+            "volts": charge.get("charger_voltage") or 0,
+            "max_amps": charge.get("charger_pilot_current") or charge.get("charge_current_request_max") or 0,
             "soc": charge.get("battery_level"),
             "limit": charge.get("charge_limit_soc"),
             "latitude": drive.get("latitude"),
@@ -526,6 +537,9 @@ class Tesla:
         return {
             "charging_state": charging_state,
             "amps": charge.get("chargerActualCurrent") or charge.get("chargeCurrentRequest") or 0,
+            "actual_amps": charge.get("chargerActualCurrent") or 0,
+            "volts": charge.get("chargerVoltage") or 0,
+            "max_amps": charge.get("chargerPilotCurrent") or charge.get("chargeCurrentRequestMax") or 0,
             "soc": charge.get("batteryLevel"),
             "limit": charge.get("chargeLimitSoc"),
             "latitude": None,
@@ -950,7 +964,7 @@ class Controller:
         load looks like it is, otherwise every 30 min (a Bluetooth query can wake a sleeping car)."""
         state = self.state
         interval = 120
-        if self.tesla.backend == "ble" and not state.charging and not self._car_sized_load():
+        if self.tesla.backend == "ble" and not state.charging and not state.fast and not self._car_sized_load():
             if state.car_note.startswith("complete"):
                 # At its limit: an hourly check only, so a car that has left is noticed. The query
                 # does not wake a sleeping car; it just fails, which still proves the car is here.
@@ -1000,8 +1014,15 @@ class Controller:
         state.car_note = charging_state.lower()
         if state.car_soc is not None:
             state.car_note += f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_limit else f", {state.car_soc:.0f}%"
+        self._check_circuit(charging_state, snap, now)
         state.save()
-        if state.charging and charging_state in {"Disconnected", "Complete", "Stopped"}:
+        if state.other_circuit and not state.fast:
+            if state.charging:
+                # Not our session: the car draws from another circuit. Forget it without a stop.
+                log(f"car is on another circuit ({state.other_circuit}); leaving it alone")
+                state.charging, state.amps = False, 0
+                state.save()
+        elif state.charging and charging_state in {"Disconnected", "Complete", "Stopped"}:
             log(f"car says {charging_state}; clearing our charging state")
             self.event("car", f"car says {charging_state}; our session ended without a stop command",
                        action="cleared", reason=f"car {charging_state.lower()}", amps=state.amps)
@@ -1019,6 +1040,46 @@ class Controller:
         if snap.get("latitude") is not None:
             state.away = self._distance_note(float(snap["latitude"]), float(snap["longitude"]))
             state.last_location_check = now
+
+    def _check_circuit(self, charging_state: str, snap: dict[str, Any], now: float) -> None:
+        """Is the car on the inverter-fed circuit? A car plugged into a house circuit is not ours to
+        throttle. The car's own numbers say it first (volts and the plug's pilot amps differ from
+        the shed circuit); the inverter says it too: a charging car that the inverter's load does
+        not show is drawing from somewhere else."""
+        state, tesla = self.state, self.config["tesla"]
+        if charging_state == "Disconnected":
+            if state.other_circuit:
+                self.event("car", "car unplugged from the other circuit", action="circuit", circuit="")
+            state.other_circuit, state.car_max_amps, state.car_volts = "", 0, 0.0
+            return
+        volts, max_amps = float(snap.get("volts") or 0), int(snap.get("max_amps") or 0)
+        actual = float(snap.get("actual_amps") or 0)
+        if max_amps:
+            state.car_max_amps = max_amps
+        if volts:
+            state.car_volts = volts
+        shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
+        why = ""
+        if volts > 50 and abs(volts - shed_volts) > 0.25 * shed_volts:
+            why = f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
+        elif max_amps > circuit:
+            why = f"its plug allows {max_amps} A, the shed circuit {circuit} A"
+        else:
+            plant = self.last_plant
+            car_watts = actual * (volts or shed_volts) * float(tesla["phases"])
+            if (charging_state == "Charging" and car_watts >= 500 and plant is not None and plant.load_watts is not None
+                    and plant.age_seconds < 30 and plant.load_watts < 0.5 * car_watts):
+                why = f"it draws {car_watts:.0f} W but the inverter load is {plant.load_watts:.0f} W"
+        if why and why.split(",")[0] != state.other_circuit.split(",")[0]:
+            if not state.other_circuit:
+                log(f"car is on another circuit: {why}")
+                self.event("car", f"car is on another circuit: {why}", action="circuit", circuit=why)
+            state.other_circuit = why
+        elif not why and state.other_circuit and volts > 50:
+            # Charging at shed volts, from a plug the shed allows: it is back on the inverter circuit.
+            log("car is back on the shed circuit")
+            self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
+            state.other_circuit = ""
 
     def _distance_note(self, lat: float, lon: float) -> str:
         site = self.config["site"]
@@ -1124,6 +1185,8 @@ class Controller:
         state = self.state
 
         self.refresh_car(now)
+        if self.fast_charge(now):
+            return
         paused = ""
         if PAUSE_PATH.exists():
             until = pause_until()
@@ -1147,6 +1210,11 @@ class Controller:
             state.save()
         plant, error = self.reader.read()
         self.last_plant = plant
+        if state.other_circuit:
+            # Plugged into a house circuit: no solar to manage, so no amps, starts or stops from us.
+            why = f"car is on another circuit ({state.other_circuit}); leaving it alone"
+            self._report(plant, Decision("hold", 0, 0, why, "other"), settings, "", "", now)
+            return
         limit_change = self.update_bonus(now, plant, settings)
         if limit_change is not None:
             result = self.command(limit_change, now)
@@ -1165,7 +1233,58 @@ class Controller:
             decision.reason += f" ({error})"
         self._report(plant, decision, settings, result, "", now)
 
-    NOTABLE = {"hard", "no_data", "paused", "car", "limit"}  # situations worth a history event when they begin or end
+    def fast_charge(self, now: float) -> bool:
+        """Dashboard fast charge: as many amps as the plug allows, grid or not, until the car is
+        full or unplugged or it is turned off. True when it decided this loop."""
+        state, settings = self.state, self.settings
+        if not FAST_PATH.exists():
+            if state.fast:
+                state.fast = False
+                state.save()
+                log("fast charge turned off")
+                self.event("service", "fast charge turned off", charging=state.charging)
+                if state.charging and not state.other_circuit:
+                    # Back to solar rules: one stop, the policy starts the car again if the sun allows.
+                    self.command(Decision("stop", 0, 0, "fast charge turned off", "fast", urgent=True), now)
+            return False
+        try:
+            started = FAST_PATH.stat().st_mtime
+        except OSError:
+            return False
+        if not state.fast:
+            state.fast, state.released = True, False
+            state.save()
+            log("fast charge on: as fast as the plug allows, until full or unplugged")
+        plant, _ = self.reader.read()
+        self.last_plant = plant
+        # Only an answer from the car after the button counts: an old "disconnected" must not end it.
+        fresh = state.car_soc_time > started
+        note = state.car_note
+        if fresh and note.startswith(("disconnected", "complete")):
+            FAST_PATH.unlink(missing_ok=True)
+            state.fast = False
+            state.charging, state.amps = False, 0
+            state.save()
+            why = "car unplugged" if note.startswith("disconnected") else "car is full"
+            log(f"fast charge ended: {why}")
+            self.event("service", f"fast charge ended: {why}")
+            return False
+        result = ""
+        if state.away:
+            decision = Decision("hold", 0, 0, f"fast charge: {state.away}", "fast")
+        elif not state.car_max_amps:
+            decision = Decision("hold", state.amps, 0, "fast charge: waiting for the car to answer", "fast")
+        elif not state.charging or state.amps != state.car_max_amps:
+            amps = state.car_max_amps
+            where = f"plug allows {amps} A" + (f" at {state.car_volts:.0f} V" if state.car_volts else "")
+            decision = Decision("start", amps, 0, f"fast charge: {where}", "fast", urgent=True)
+            result = self.command(decision, now)
+        else:
+            decision = Decision("hold", state.amps, 0, f"fast charge at {state.amps} A", "fast")
+        self._report(plant, decision, settings, result, "", now)
+        return True
+
+    NOTABLE = {"hard", "no_data", "paused", "car", "limit", "fast", "other"}  # situations worth a history event when they begin or end
 
     def event(self, kind: str, detail: str, **data: Any) -> None:
         """A history event with the plant and car numbers of the moment attached."""
@@ -1215,7 +1334,13 @@ class Controller:
                 "policy_ok": decision.policy_ok,
                 "amps": state.amps,
                 "charging": state.charging,
-                "car_watts": round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"]) if state.charging else 0,
+                # Draw on the inverter-fed circuit only: a car on a house circuit is not shed load.
+                "car_watts": round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"])
+                if state.charging and not state.other_circuit else 0,
+                "fast": state.fast,
+                "other_circuit": state.other_circuit,
+                "car_max_amps": state.car_max_amps,
+                "car_volts": state.car_volts,
                 "reason": decision.reason,
                 "tesla_result": result,
                 "last_error": state.last_error,

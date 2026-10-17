@@ -51,6 +51,7 @@ SETTINGS_PATH = HERE / "settings.json"
 PAUSE_PATH = HERE / "DISABLED"
 RESTART_MARK_PATH = HERE / "RESTARTING"  # dashboard/update.sh: "the charger comes right back, leave the car charging"
 CHECK_CAR_PATH = HERE / "CHECK_CAR"  # dashboard: "ask the car what it is doing on the next loop"
+FAST_PATH = HERE / "FAST_CHARGE"  # dashboard: "charge as fast as the plug allows, grid or not", until full or unplugged
 VERSION_PATH = HERE / "VERSION"  # written by update.sh / prepare_card.sh from git
 
 

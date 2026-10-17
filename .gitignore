@@ -23,6 +23,7 @@ CHECK_CAR
 settings.json
 controller_state.json
 DISABLED
+FAST_CHARGE
 history.db
 history.db.bak
 history.db-wal

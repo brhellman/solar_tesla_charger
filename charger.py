@@ -71,6 +71,11 @@ BONUS_PROBE_DRAIN_WATTS = 30
 BONUS_PROBE_BACKOFF_SECONDS = 300
 BONUS_RETRY_SECONDS = 1800  # after a bonus session ends, before the next attempt
 BONUS_LIMIT_RETRY_SECONDS = 600  # between attempts to change the car's limit after a failure
+# Amp-step check (no meter on the car circuit): when the Pi changes the car's amps, the shed's load
+# must move by about the same watts if the car is on the shed outlet. Smaller steps drown in other loads.
+STEP_MIN_WATTS = 300
+STEP_PASS, STEP_FAIL = 0.5, 0.2  # share of the expected change seen: at least PASS = on the shed, at most FAIL = not
+STEP_FAILS_TO_DECIDE = 2  # failed checks in a row before the car is taken to be on another circuit
 SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
 
 
@@ -127,7 +132,7 @@ class Decision:
 # What the Pi knows about one car. The car on the plug keeps these in ControllerState itself;
 # the other cars' copies wait in ControllerState.others until one of them is plugged in.
 PER_CAR = ("car_ready", "car_note", "car_soc", "car_limit", "car_soc_time", "car_limit_wanted", "car_limit_sent",
-           "limit_tries", "last_limit_try", "other_circuit", "car_max_amps", "car_volts", "last_wake", "full_amps_done")
+           "limit_tries", "last_limit_try", "other_circuit", "car_max_amps", "car_volts", "last_wake", "full_amps_done", "steps_other", "step_fails")
 
 
 @dataclass
@@ -168,6 +173,10 @@ class ControllerState:
     # Off the shed outlet a car charges at its plug's full amps: the Pi sets them once per plug-in
     # (a Tesla keeps the shed's solar amps for the house plug too, as it is the same place). Cleared on unplug.
     full_amps_done: bool = False
+    # The amp-step check found the shed load does not follow this car's amps (see STEP_*): it is on
+    # another circuit even if the load, by chance, looks like it. Kept until the car is unplugged.
+    steps_other: str = ""
+    step_fails: int = 0
     # Two cars, one outlet: car_vin is the car on the plug (or last seen there), others the rest by VIN.
     car_vin: str = ""
     others: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -177,7 +186,7 @@ class ControllerState:
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
                "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
                "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent",
-               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others", "full_amps_done")
+               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others", "full_amps_done", "steps_other", "step_fails")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -796,6 +805,8 @@ class Controller:
         self.last_log = 0.0
         self.tag_since = time.time()  # when the current situation began, for "since HH:MM" on the dashboard
         self.started = time.time()
+        self.load_log: deque[tuple[float, float]] = deque()  # (time, inverter load W), the last few minutes
+        self.step: dict[str, Any] | None = None  # an amp-step check waiting for the car's next answer
         self.settings: dict[str, Any] = load_settings(config)
 
     @staticmethod
@@ -829,6 +840,7 @@ class Controller:
         self.tesla = Tesla(self.config, vin)
         state.last_error = ""
         self.history.clear()
+        self.step = None
         state.save()
         log(f"{self.car_name()} is on the plug now ({why}); {old} is not")
         self.event("car", f"{self.car_name()} is on the plug now ({why})", action="switch", was=old)
@@ -1204,6 +1216,7 @@ class Controller:
             state.car_soc, state.car_limit, state.car_soc_time = snap["soc"], snap.get("limit"), now
             state.save()
         state.car_note = self._note(charging_state, state.car_soc, state.car_limit)
+        self._end_step(snap, now)
         self._check_circuit(charging_state, snap, now)
         if state.other_circuit and not state.fast:
             state.full_amps_done = self._full_amps(self.tesla, snap, state.full_amps_done, self.car_name())
@@ -1243,6 +1256,7 @@ class Controller:
             if state.other_circuit:
                 self.event("car", "car unplugged from the other circuit", action="circuit", circuit="")
             state.other_circuit, state.car_max_amps, state.car_volts, state.full_amps_done = "", 0, 0.0, False
+            state.steps_other, state.step_fails, self.step = "", 0, None
             return
         volts, max_amps = float(snap.get("volts") or 0), int(snap.get("max_amps") or 0)
         actual = float(snap.get("actual_amps") or 0)
@@ -1275,6 +1289,8 @@ class Controller:
             return f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
         if max_amps > circuit:
             return f"its plug allows {max_amps} A, the shed circuit {circuit} A"
+        if not other_car and self.state.steps_other:
+            return self.state.steps_other
         plant, state = self.last_plant, self.state
         car_watts = float(snap.get("actual_amps") or 0) * (volts or shed_volts) * float(tesla["phases"])
         if (snap.get("charging_state") == "Charging" and car_watts >= 500 and plant is not None
@@ -1285,6 +1301,63 @@ class Controller:
             if shed < 0.5 * car_watts:
                 return f"it draws {car_watts:.0f} W but the shed panel carries {max(0.0, shed):.0f} W"
         return ""
+
+    # Amp-step check. A car on the shed outlet draws through the inverter, so when the Pi changes its
+    # amps the inverter's load moves by about the same watts. A car on a house outlet with the same
+    # volts and plug amps can look like the shed car while another big load runs in the shed; it
+    # gives itself away when its amps change and the shed load does not.
+
+    def _log_load(self, plant: Plant | None, now: float) -> None:
+        if plant is not None and plant.load_watts is not None:
+            self.load_log.append((now, plant.load_watts))
+        while self.load_log and now - self.load_log[0][0] > 600:
+            self.load_log.popleft()
+
+    def _load_avg(self, start: float, end: float) -> float | None:
+        loads = [w for t, w in self.load_log if start <= t <= end]
+        return sum(loads) / len(loads) if loads else None
+
+    def _begin_step(self, old_amps: int, amps: int, now: float) -> None:
+        """A start or amp change just went to the car: note the shed load before it."""
+        state, tesla = self.state, self.config["tesla"]
+        expected = (amps - old_amps) * float(tesla["charge_voltage"]) * float(tesla["phases"])
+        before = self._load_avg(now - 30, now)
+        if abs(expected) < STEP_MIN_WATTS or before is None or state.other_circuit or state.fast:
+            self.step = None
+            return
+        self.step = {"time": now, "before": before, "expected": expected, "amps": amps}
+        state.last_car_refresh = now - 80  # ask the car in about 40 s (every 120 s while charging)
+
+    def _end_step(self, snap: dict[str, Any], now: float) -> None:
+        """The car answered: once it says it draws the new amps, did the shed load move with it?"""
+        step, state = self.step, self.state
+        if step is None or not state.charging:
+            return
+        if now - step["time"] > 300:
+            self.step = None  # too long ago to tell anything
+            return
+        actual = float(snap.get("actual_amps") or 0)
+        if now - step["time"] < 30 or snap.get("charging_state") != "Charging" or abs(actual - step["amps"]) > 1:
+            return  # the car is not drawing the new amps yet: wait for its next answer
+        after = self._load_avg(now - 20, now + 1)
+        if after is None:
+            return
+        self.step = None
+        seen, expected = after - step["before"], step["expected"]
+        share = seen / expected
+        if share >= STEP_PASS:
+            state.step_fails = 0
+            return
+        if share > STEP_FAIL:
+            return  # something else in the shed switched at the same time: no verdict
+        state.step_fails += 1
+        log(f"amp check: the car went to {step['amps']} A but the shed load moved {seen:+.0f} W, not {expected:+.0f} W "
+            f"({state.step_fails} of {STEP_FAILS_TO_DECIDE})")
+        self.event("car", f"amp check failed: shed load moved {seen:+.0f} W for {expected:+.0f} W", action="step_check",
+                   seen=round(seen), expected=round(expected), fails=state.step_fails)
+        if state.step_fails >= STEP_FAILS_TO_DECIDE:
+            state.steps_other = f"the shed load did not follow its amp changes ({seen:+.0f} W for {expected:+.0f} W)"
+        state.save()
 
     def _distance_note(self, lat: float, lon: float) -> str:
         site = self.config["site"]
@@ -1347,6 +1420,8 @@ class Controller:
             state.last_car_refresh = 0.0  # the car is awake now: ask it what it is doing
             state.save()
             return result
+        if decision.action in {"start", "set"}:
+            self._begin_step(state.amps if state.charging else 0, decision.amps, now)
         if decision.action == "start":
             state.charging, state.amps = True, decision.amps
             state.last_start_stop = state.last_amp_change = now
@@ -1419,6 +1494,7 @@ class Controller:
             state.save()
         plant, error = self.reader.read()
         self.last_plant = plant
+        self._log_load(plant, now)
         if state.other_circuit:
             # Plugged into a house circuit: no solar to manage, so no amps, starts or stops from us.
             why = f"car is on another circuit ({state.other_circuit}); leaving it alone"

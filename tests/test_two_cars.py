@@ -193,6 +193,22 @@ def test_parked_car_on_the_house_plug_is_checked_without_waking() -> None:
     assert all(v != VIN1 for v, *_ in FakeTesla.sent), FakeTesla.sent
 
 
+def test_shed_panel_load_tells_a_house_120v_outlet_from_the_shed() -> None:
+    """Same 120 V and 12 A pilot as the shed outlet: only the shed panel's load can tell them apart."""
+    # The white car charges on a house 120 V outlet; the shed panel carries only the shed.
+    c = controller({VIN1: ASLEEP, VIN2: snap("Charging", amps=12, volts=120, pilot=12, request=7)})
+    c.last_plant = plant(4, 0, soc=90)  # something car-sized on the shed, but it is not the white car's 1440 W
+    c.state.others[VIN2] = {"car_note": "disconnected"}
+    c.refresh_car(NOON)
+    assert c.state.car_vin == VIN1 and not c.state.charging, c.state
+    assert FakeTesla.sent == [(VIN2, "set", 12)], FakeTesla.sent  # full amps on the house outlet
+    # Same car, and the shed panel does carry its draw: it is on the shed outlet, so it takes the plug.
+    c = controller({VIN1: ASLEEP, VIN2: snap("Charging", amps=12, volts=120, pilot=12)})
+    c.last_plant = plant(12, 0, soc=90)
+    c.refresh_car(NOON)
+    assert c.state.car_vin == VIN2 and c.state.charging and not c.state.other_circuit, c.state
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

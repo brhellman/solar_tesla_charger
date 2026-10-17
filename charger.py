@@ -887,7 +887,7 @@ class Controller:
             if charging_state == "Disconnected":
                 saved["full_amps_done"] = False
                 continue
-            if self._circuit_mismatch(snap) and not state.car_note.startswith(("disconnected", "away")):
+            if self._circuit_mismatch(snap, other_car=True) and not state.car_note.startswith(("disconnected", "away")):
                 # Plugged into a house circuit, while the car we know may still be on the shed plug.
                 saved["full_amps_done"] = self._full_amps(tesla, snap, bool(saved.get("full_amps_done")), car["name"])
                 state.save()
@@ -925,7 +925,7 @@ class Controller:
             saved["car_note"] = self._note(charging_state, saved.get("car_soc"), saved.get("car_limit"))
             if charging_state == "Disconnected":
                 saved["full_amps_done"] = False
-            elif self._circuit_mismatch(snap):
+            elif self._circuit_mismatch(snap, other_car=True):
                 saved["full_amps_done"] = self._full_amps(tesla, snap, False, car["name"])
             state.save()
 
@@ -1250,14 +1250,7 @@ class Controller:
             state.car_max_amps = max_amps
         if volts:
             state.car_volts = volts
-        shed_volts = float(tesla["charge_voltage"])
         why = self._circuit_mismatch(snap)
-        if not why:
-            plant = self.last_plant
-            car_watts = actual * (volts or shed_volts) * float(tesla["phases"])
-            if (charging_state == "Charging" and car_watts >= 500 and plant is not None and plant.load_watts is not None
-                    and plant.age_seconds < 30 and plant.load_watts < 0.5 * car_watts):
-                why = f"it draws {car_watts:.0f} W but the inverter load is {plant.load_watts:.0f} W"
         if why and why.split(",")[0] != state.other_circuit.split(",")[0]:
             if not state.other_circuit:
                 log(f"car is on another circuit: {why}")
@@ -1269,8 +1262,12 @@ class Controller:
             self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
             state.other_circuit = ""
 
-    def _circuit_mismatch(self, snap: dict[str, Any]) -> str:
-        """The car's own numbers that say it is not on the shed circuit ('' = they fit the shed)."""
+    def _circuit_mismatch(self, snap: dict[str, Any], other_car: bool = False) -> str:
+        """What says the car is not on the shed circuit ('' = everything fits the shed). The car's own
+        numbers first (its volts and the most amps its plug allows), then the shed panel: the shed is
+        a subpanel fed only by the inverter, so a car charging on the shed outlet shows in the inverter's
+        load, and one whose draw the load does not show is on some other circuit. other_car: this is
+        not the car on the plug, so a session of ours on the shed outlet is taken out of the load first."""
         tesla = self.config["tesla"]
         volts, max_amps = float(snap.get("volts") or 0), int(snap.get("max_amps") or 0)
         shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
@@ -1278,6 +1275,15 @@ class Controller:
             return f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
         if max_amps > circuit:
             return f"its plug allows {max_amps} A, the shed circuit {circuit} A"
+        plant, state = self.last_plant, self.state
+        car_watts = float(snap.get("actual_amps") or 0) * (volts or shed_volts) * float(tesla["phases"])
+        if (snap.get("charging_state") == "Charging" and car_watts >= 500 and plant is not None
+                and plant.load_watts is not None and plant.age_seconds < 30):
+            shed = plant.load_watts
+            if other_car and state.charging and not state.other_circuit:
+                shed -= state.amps * shed_volts * float(tesla["phases"])
+            if shed < 0.5 * car_watts:
+                return f"it draws {car_watts:.0f} W but the shed panel carries {max(0.0, shed):.0f} W"
         return ""
 
     def _distance_note(self, lat: float, lon: float) -> str:

@@ -64,7 +64,7 @@ def test_inverter_load_tells_too() -> None:
     c.last_plant = plant(0, 0, soc=48, pv=0)  # load is the shed's own ~100 W
     c.tesla.snapshot = lambda: snap(amps=10, volts=121, pilot=12)
     c.refresh_car(NOON)
-    assert "inverter load" in c.state.other_circuit, c.state.other_circuit
+    assert "shed panel" in c.state.other_circuit, c.state.other_circuit
     # At the shed the inverter carries it: not another circuit, and the car is adopted.
     c = controller()
     c.last_plant = plant(10, 0, soc=48, pv=0)

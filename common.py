@@ -292,12 +292,35 @@ PROTOCOLS = {
     "pi30": "Voltronic PI30: QPIGS over USB HID or RS232 at 2400 baud",
 }
 
+VIN_PATTERN = r"[A-HJ-NPR-Z0-9]{17}"
+NAME_PATTERN = r"[\w .'()-]{0,30}"
+PAINTS = {"black": "Black", "white": "White", "gray": "Gray", "blue": "Blue", "red": "Red"}
+
+
+def cars(config: dict[str, Any]) -> list[dict[str, str]]:
+    """The cars that may be on the plug: car 1 always, car 2 once its VIN is set. They share
+    one outlet, so at most one of them is on the inverter circuit at a time."""
+    tesla = config["tesla"]
+    vin = str(tesla.get("vin") or "")
+    out = [{"vin": vin, "name": str(tesla.get("name") or "Car 1"), "paint": str(tesla.get("paint") or "black")}]
+    vin2 = str(tesla.get("vin2") or "")
+    if re.fullmatch(VIN_PATTERN, vin2) and vin2 != vin:
+        out.append({"vin": vin2, "name": str(tesla.get("name2") or "Car 2"), "paint": str(tesla.get("paint2") or "white")})
+    return out
+
+
 CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Inverter", ("inverter", "protocol"), "choice", "How the inverter talks", {"choices": PROTOCOLS}),
     ("Inverter", ("inverter", "modbus_address"), "int", "Modbus address (inverter menu item 30)", {"min": 1, "max": 247}),
     ("Inverter", ("inverter", "modbus_baud"), "int", "Modbus baud rate (9600 unless told otherwise)", {"min": 1200, "max": 115200}),
     ("Car connection", ("tesla_api", "backend"), "choice", "How the Pi commands the car", {"choices": BACKENDS}),
     ("Car connection", ("tesla", "vin"), "text", "Tesla VIN", {"pattern": r"[A-HJ-NPR-Z0-9]{17}|YOUR_VIN", "upper": True}),
+    ("Car connection", ("tesla", "name"), "text", "Car name, e.g. Black Model Y", {"pattern": NAME_PATTERN, "default": ""}),
+    ("Car connection", ("tesla", "paint"), "choice", "Car color on the dashboard", {"choices": PAINTS, "default": "black"}),
+    ("Car connection", ("tesla", "vin2"), "text", "Second car: VIN (blank = one car). Both share the one outlet: move the plug",
+     {"pattern": f"({VIN_PATTERN})?", "upper": True, "default": ""}),
+    ("Car connection", ("tesla", "name2"), "text", "Second car: name", {"pattern": NAME_PATTERN, "default": ""}),
+    ("Car connection", ("tesla", "paint2"), "choice", "Second car: color on the dashboard", {"choices": PAINTS, "default": "white"}),
     ("Car connection", ("tesla_api", "tessie_token"), "secret", "Tessie access token", {}),
     ("Car connection", ("tesla_api", "tesla_access_token"), "secret", "Tesla owner access token", {}),
     ("Car connection", ("tesla_api", "ble", "ssh_host"), "text", "Car Pi SSH host, e.g. pi@car-zero.local (blank = this Pi)",
@@ -363,6 +386,8 @@ def config_payload(config: dict[str, Any]) -> list[dict[str, Any]]:
         value = _get(config, path)
         if kind == "secret":
             value = bool(value)
+        elif value is None:
+            value = opts.get("default")
         out.append({"group": group, "key": ".".join(path), "kind": kind, "label": label, "value": value, **opts})
     return out
 
@@ -405,6 +430,9 @@ def apply_config_update(config: dict[str, Any], data: dict[str, Any]) -> dict[st
         for part in path[:-1]:
             target = target.setdefault(part, {})
         target[path[-1]] = value
+    tesla = new.get("tesla", {})
+    if tesla.get("vin2") and tesla.get("vin2") == tesla.get("vin"):
+        raise ValueError("the second car's VIN is the same as the first car's")
     return new
 
 

@@ -513,7 +513,7 @@ def sessions(count: int) -> list[dict[str, Any]]:
                     out.append(open_)
                 open_ = {"start": row["t"], "end": None, "amps_max": int(d.get("amps") or 0), "amps_start": int(d.get("amps") or 0),
                          "car_soc_start": d.get("car_soc"), "car_soc_end": None, "battery_mode": d.get("battery_mode"),
-                         "soc_start": d.get("soc"), "soc_end": None, "ended": "", "adopted": action == "adopt"}
+                         "soc_start": d.get("soc"), "soc_end": None, "ended": "", "adopted": action == "adopt", "car": d.get("car", "")}
             elif open_ and action == "set":
                 open_["amps_max"] = max(open_["amps_max"], int(d.get("amps") or 0))
             elif open_ and action in ("stop", "cleared"):
@@ -544,6 +544,7 @@ def sessions(count: int) -> list[dict[str, Any]]:
                 "pv_kwh": round((agg["pv_wh"] or 0) / 1000, 2), "battery_mode": s["battery_mode"],
                 "soc_start": s["soc_start"], "soc_end": s["soc_end"], "car_soc_start": s["car_soc_start"], "car_soc_end": s["car_soc_end"],
                 "ended": s["ended"], "ended_detail": s.get("ended_detail", ""), "adopted": s["adopted"], "start": s["start"], "end": s["end"],
+                "car": s["car"],
             })
     return list(reversed(done))
 

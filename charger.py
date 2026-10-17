@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -47,6 +47,7 @@ from common import (
     RUN_DIR,
     STATUS_PATH,
     array_watts,
+    cars,
     load_config,
     load_json,
     load_settings,
@@ -123,6 +124,12 @@ class Decision:
     limit: int | None = None  # limit: the charge limit (%) to send to the car
 
 
+# What the Pi knows about one car. The car on the plug keeps these in ControllerState itself;
+# the other cars' copies wait in ControllerState.others until one of them is plugged in.
+PER_CAR = ("car_ready", "car_note", "car_soc", "car_limit", "car_soc_time", "car_limit_wanted", "car_limit_sent",
+           "limit_tries", "last_limit_try", "other_circuit", "car_max_amps", "car_volts", "last_wake")
+
+
 @dataclass
 class ControllerState:
     charging: bool = False
@@ -158,13 +165,16 @@ class ControllerState:
     car_max_amps: int = 0  # the most the plug the car is on allows (its pilot current)
     car_volts: float = 0.0
     fast: bool = False  # a dashboard fast charge is running (FAST_PATH)
+    # Two cars, one outlet: car_vin is the car on the plug (or last seen there), others the rest by VIN.
+    car_vin: str = ""
+    others: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # car_ready/car_note too: a restart must not forget that the car said "complete"
     # and start sending commands to a full, sleeping car.
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
                "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
                "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent",
-               "other_circuit", "car_max_amps", "car_volts", "fast")
+               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -173,6 +183,15 @@ class ControllerState:
 
     def save(self) -> None:
         write_json_atomic(CONTROLLER_STATE_PATH, {k: getattr(self, k) for k in self.PERSIST})
+
+    def swap_car(self, vin: str) -> None:
+        """Make vin the car on the plug: file away what we know of the current one, bring back the new one's."""
+        if self.car_vin:
+            self.others[self.car_vin] = {k: getattr(self, k) for k in PER_CAR}
+        saved, blank = self.others.pop(vin, {}), ControllerState()
+        for k in PER_CAR:
+            setattr(self, k, saved.get(k, getattr(blank, k)))
+        self.car_vin = vin
 
 
 # ---------------------------------------------------------------- sources
@@ -330,10 +349,10 @@ class PlantReader:
 
 
 class Tesla:
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(self, config: dict[str, Any], vin: str = "") -> None:
         self.api = config["tesla_api"]
         self.backend = self.api["backend"]
-        self.vin = config["tesla"]["vin"]
+        self.vin = vin or config["tesla"]["vin"]
         self._vehicle_id: int | None = None
         self._last_start_wake = 0.0
 
@@ -761,9 +780,11 @@ class Controller:
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.reader = PlantReader(config)
-        self.tesla = Tesla(config)
-        self.tesla_key = self._tesla_key(config)
+        self.cars = cars(config)
         self.state = ControllerState.load()
+        self._pick_car()
+        self.tesla = Tesla(config, self.state.car_vin)
+        self.tesla_key = self._tesla_key(config)
         self.history: deque[tuple[float, float]] = deque()
         self.last_plant: Plant | None = None
         self.last_tag = ""
@@ -775,6 +796,103 @@ class Controller:
     @staticmethod
     def _tesla_key(config: dict[str, Any]) -> str:
         return json.dumps([config["tesla"], config["tesla_api"]], sort_keys=True)
+
+    def _pick_car(self) -> None:
+        """Keep the car on the plug one of the configured cars (first start, or a VIN changed in Settings)."""
+        state, vins = self.state, [c["vin"] for c in self.cars]
+        if state.car_vin not in vins:
+            if not state.car_vin or state.charging:
+                state.car_vin = vins[0]  # what the state holds is this car's (an install from before two cars)
+            else:
+                state.swap_car(vins[0])
+            state.save()
+        others = {v: f for v, f in state.others.items() if v in vins and v != state.car_vin}
+        if others != state.others:
+            state.others = others
+            state.save()
+
+    def car_name(self, vin: str | None = None) -> str:
+        vin = self.state.car_vin if vin is None else vin
+        return next((c["name"] for c in self.cars if c["vin"] == vin), "car")
+
+    def switch_car(self, vin: str, now: float, why: str) -> None:
+        """Another car is on the plug now (one outlet, the plug was moved)."""
+        state, old = self.state, self.car_name()
+        if state.bonus:
+            self._end_bonus(now, "another car is on the plug")
+        state.swap_car(vin)
+        self.tesla = Tesla(self.config, vin)
+        state.last_error = ""
+        self.history.clear()
+        state.save()
+        log(f"{self.car_name()} is on the plug now ({why}); {old} is not")
+        self.event("car", f"{self.car_name()} is on the plug now ({why})", action="switch", was=old)
+
+    def probe_other_cars(self, now: float, wake: bool) -> None:
+        """Two cars, one outlet. When the car we know says it is unplugged or gone, or is on another
+        circuit, or the inverter carries a car's load that no session of ours explains, ask the other
+        car, and make it the car on the plug if its cable is in. A sleeping car is woken only for
+        Check car, or hourly while the policy would charge it (the same rule as for the car on the plug)."""
+        state = self.state
+        if len(self.cars) < 2 or state.charging or not self.tesla.live:
+            return
+        unclaimed_load = self._car_sized_load()
+        if not (state.car_note.startswith(("disconnected", "away")) or state.other_circuit or unclaimed_load):
+            return
+        if (not unclaimed_load and state.car_limit_wanted is not None and state.car_limit_wanted != state.car_limit_sent
+                and state.limit_tries < 6 and not state.car_note.startswith("away")):
+            return  # this car is owed its normal limit back; that goes out first, then the others are asked
+        for car in self.cars:
+            vin = car["vin"]
+            if vin == state.car_vin:
+                continue
+            saved = state.others.setdefault(vin, {})
+            tesla = Tesla(self.config, vin)
+            try:
+                try:
+                    snap = tesla.snapshot()
+                except RuntimeError as exc:
+                    # Here but asleep ("Couldn't verify success"): wake it if that is allowed right now.
+                    if "verify success" not in str(exc) or not (
+                            wake or (tesla.backend == "ble" and now - float(saved.get("last_wake") or 0) >= 3600
+                                     and self._would_start(now, saved))):
+                        raise
+                    saved["last_wake"] = now
+                    tesla.wake()
+                    snap = tesla.snapshot()
+            except Exception as exc:
+                if self._no_contact(str(exc)):
+                    if not str(saved.get("car_note") or "").startswith("away"):
+                        saved["car_note"], saved["car_ready"] = f"away since {datetime.fromtimestamp(now).strftime('%H:%M')}", False
+                        log(f"{car['name']} away: no Bluetooth contact")
+                        state.save()
+                else:
+                    log(f"{car['name']} state skipped: {exc}")
+                continue
+            if snap is None:
+                continue
+            charging_state = snap["charging_state"] or "?"
+            if str(saved.get("car_note") or "").startswith("away"):
+                log(f"{car['name']} is back in Bluetooth range")
+            if snap.get("soc") is not None:
+                saved.update(car_soc=snap["soc"], car_limit=snap.get("limit"), car_soc_time=now)
+            saved["car_ready"] = charging_state not in {"Disconnected", "Complete"}
+            saved["car_note"] = self._note(charging_state, saved.get("car_soc"), saved.get("car_limit"))
+            state.save()
+            if charging_state == "Disconnected":
+                continue
+            if self._circuit_mismatch(snap) and not state.car_note.startswith(("disconnected", "away")):
+                continue  # plugged into a house circuit, while the car we know may still be on the shed plug
+            self.switch_car(vin, now, f"it says {charging_state.lower()}")
+            self._apply_snapshot(snap, now)
+            return
+
+    @staticmethod
+    def _note(charging_state: str, soc: float | None, limit: int | None) -> str:
+        note = charging_state.lower()
+        if soc is not None:
+            note += f", {soc:.0f}% of {limit}%" if limit else f", {soc:.0f}%"
+        return note
 
     def check_zero(self) -> None:
         """ble backend: is the car Pi answering SSH? Shown on the Live tab as the car note."""
@@ -948,14 +1066,17 @@ class Controller:
             return False
         return self._would_start(now)
 
-    def _would_start(self, now: float) -> bool:
-        """Would the policy start the car right now if the car were plugged in and ready?"""
+    def _would_start(self, now: float, car: dict[str, Any] | None = None) -> bool:
+        """Would the policy start the car right now if the car were plugged in and ready?
+        car: another car's saved fields (state.others) to ask about instead of the car on the plug."""
         state, plant = self.state, self.last_plant
         if plant is None or state.charging:
             return False
-        if state.car_soc is not None and state.car_soc >= car_limit(state, self.settings):
-            return False
         probe = ControllerState(**{k: getattr(state, k) for k in state.PERSIST})
+        for k, v in (car or {}).items():
+            setattr(probe, k, v)
+        if probe.car_soc is not None and probe.car_soc >= car_limit(probe, self.settings):
+            return False
         probe.car_ready, probe.charging, probe.amps = True, False, 0
         return decide(plant, probe, self.config, self.settings, deque(), now).tag in {"start", "cooldown"}
 
@@ -973,7 +1094,8 @@ class Controller:
                 # Unplugged, stopped or away: every 30 min, but every 5 min while the policy would
                 # charge it (sun to use, or the battery in reserve/drain), so a car plugged in at
                 # noon is not ignored for half an hour.
-                interval = 300 if self._start_worthy() or self._would_start(now) else 1800
+                interval = 300 if (self._start_worthy() or self._would_start(now)
+                                   or any(self._would_start(now, car) for car in state.others.values())) else 1800
         wake = False
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
@@ -994,13 +1116,18 @@ class Controller:
                 self.tesla.wake()
             snap = self.tesla.snapshot()
         except Exception as exc:
+            snap = None
             if self._no_contact(str(exc)):
                 self.car_away(now, str(exc))
             elif not state.car_note.startswith("away"):
                 log(f"car state skipped: {exc}")
-            return
-        if snap is None:
-            return
+        if snap is not None:
+            self._apply_snapshot(snap, now)
+        self.probe_other_cars(now, wake)
+
+    def _apply_snapshot(self, snap: dict[str, Any], now: float) -> None:
+        """What the car on the plug just said about itself."""
+        state = self.state
         if state.car_note.startswith("away"):
             log("car is back in Bluetooth range")
             self.event("car", "car is back in Bluetooth range", action="back")
@@ -1011,9 +1138,7 @@ class Controller:
         if snap.get("soc") is not None:
             state.car_soc, state.car_limit, state.car_soc_time = snap["soc"], snap.get("limit"), now
             state.save()
-        state.car_note = charging_state.lower()
-        if state.car_soc is not None:
-            state.car_note += f", {state.car_soc:.0f}% of {state.car_limit}%" if state.car_limit else f", {state.car_soc:.0f}%"
+        state.car_note = self._note(charging_state, state.car_soc, state.car_limit)
         self._check_circuit(charging_state, snap, now)
         state.save()
         if state.other_circuit and not state.fast:
@@ -1058,13 +1183,9 @@ class Controller:
             state.car_max_amps = max_amps
         if volts:
             state.car_volts = volts
-        shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
-        why = ""
-        if volts > 50 and abs(volts - shed_volts) > 0.25 * shed_volts:
-            why = f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
-        elif max_amps > circuit:
-            why = f"its plug allows {max_amps} A, the shed circuit {circuit} A"
-        else:
+        shed_volts = float(tesla["charge_voltage"])
+        why = self._circuit_mismatch(snap)
+        if not why:
             plant = self.last_plant
             car_watts = actual * (volts or shed_volts) * float(tesla["phases"])
             if (charging_state == "Charging" and car_watts >= 500 and plant is not None and plant.load_watts is not None
@@ -1080,6 +1201,17 @@ class Controller:
             log("car is back on the shed circuit")
             self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
             state.other_circuit = ""
+
+    def _circuit_mismatch(self, snap: dict[str, Any]) -> str:
+        """The car's own numbers that say it is not on the shed circuit ('' = they fit the shed)."""
+        tesla = self.config["tesla"]
+        volts, max_amps = float(snap.get("volts") or 0), int(snap.get("max_amps") or 0)
+        shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
+        if volts > 50 and abs(volts - shed_volts) > 0.25 * shed_volts:
+            return f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
+        if max_amps > circuit:
+            return f"its plug allows {max_amps} A, the shed circuit {circuit} A"
+        return ""
 
     def _distance_note(self, lat: float, lon: float) -> str:
         site = self.config["site"]
@@ -1176,11 +1308,15 @@ class Controller:
         self.config = config = load_config()
         self.settings = settings = load_settings(config)
         self.reader.max_age = float(config["safety"]["max_data_age_seconds"])
-        if self._tesla_key(config) != self.tesla_key:
-            self.tesla, self.tesla_key = Tesla(config), self._tesla_key(config)
+        self.cars = cars(config)
+        self._pick_car()
+        if self._tesla_key(config) != self.tesla_key or self.tesla.vin != self.state.car_vin:
+            changed = self._tesla_key(config) != self.tesla_key
+            self.tesla, self.tesla_key = Tesla(config, self.state.car_vin), self._tesla_key(config)
             self.state.last_error = ""
-            log(f"car connection settings changed; backend is now {self.tesla.backend}")
-            self.event("service", f"car connection settings changed; backend is now {self.tesla.backend}")
+            if changed:
+                log(f"car connection settings changed; backend is now {self.tesla.backend}")
+                self.event("service", f"car connection settings changed; backend is now {self.tesla.backend}")
         now = time.time()
         state = self.state
 
@@ -1295,6 +1431,8 @@ class Controller:
             car_soc=state.car_soc, car_limit=state.car_limit,
             battery_mode="bonus" if state.bonus else self.settings.get("battery_mode"),
         )
+        if len(self.cars) > 1:
+            data.setdefault("car", self.car_name())
         history.event("charger", kind, detail, data)
 
     def _report(
@@ -1355,9 +1493,21 @@ class Controller:
                 "car_limit_held": car_limit(state, settings),
                 "car_limit_wanted": state.car_limit_wanted,
                 "car_limit_sent": state.car_limit_sent,
+                "car_name": self.car_name(),
+                "cars": self._cars_status(),
                 "battery_watts": None if plant is None or plant.battery_watts is None else round(plant.battery_watts),
             },
         )
+
+    def _cars_status(self) -> list[dict[str, Any]]:
+        """Every car, the one on the plug first: the Live tab draws it at the outlet, the rest parked."""
+        state, out = self.state, []
+        for car in sorted(self.cars, key=lambda c: c["vin"] != state.car_vin):
+            known = {k: getattr(state, k) for k in PER_CAR} if car["vin"] == state.car_vin else state.others.get(car["vin"], {})
+            out.append({"name": car["name"], "paint": car["paint"], "active": car["vin"] == state.car_vin,
+                        "car": known.get("car_note") or "", "car_soc": known.get("car_soc"),
+                        "car_limit": known.get("car_limit"), "car_soc_time": known.get("car_soc_time")})
+        return out
 
     def shutdown(self) -> None:
         """Service stopping: no controller means no solar session."""

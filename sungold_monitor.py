@@ -693,6 +693,14 @@ HTML = """<!doctype html>
   .flow .dash.sun { stroke: var(--gold); } .flow .dash.bat { stroke: var(--green-bright); } .flow .dash.grd { stroke: var(--red); }
   .flow .dash.shd { stroke: #4c8dff; } .flow .dash.carn { stroke: #c08cff; }
   /* The sun: rays turn slowly while it shines, it smiles with the output, and sleeps at night. */
+  /* Car paint: the drawing is shared (svg use), so the colors travel in as custom properties that
+     the drawing's inline styles read; stylesheet selectors do not reach into a use copy. */
+  .flow .car { --cb: #1b1c20; --cs: #3a3c44; --cr: #4d5059; --cm: #2a2c33; --ch: #3f424a; --cc: #2c2e35; }
+  .flow .car[data-paint="white"] { --cb: #e8eaed; --cs: #9ea3ab; --cr: #ffffff; --cm: #b4b8bf; --ch: #a3a8b0; --cc: #cdd1d6; }
+  .flow .car[data-paint="gray"] { --cb: #50545b; --cs: #6f747c; --cr: #80858d; --cm: #43464c; --ch: #60646b; --cc: #474a50; }
+  .flow .car[data-paint="blue"] { --cb: #1d3b78; --cs: #34548f; --cr: #4a6aa6; --cm: #18305f; --ch: #2c4a85; --cc: #1a3369; }
+  .flow .car[data-paint="red"] { --cb: #8a1a1f; --cs: #a8353a; --cr: #c0484d; --cm: #6e1418; --ch: #9b2a2f; --cc: #771619; }
+  .flow .parked { opacity: 0.6; }
   .flow .rays { transform-box: view-box; transform-origin: 180px 30px; animation: spin 40s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .flow .sungrp .eyes-shut, .flow .sungrp .smile-small, .flow .sungrp .mouth-sleep, .flow .sungrp .zz { display: none; }
@@ -732,7 +740,7 @@ HTML = """<!doctype html>
 <main>
   <section id="live" class="view on">
     <div class="panel flow" style="margin-bottom:0.75rem" aria-label="Where the power is going right now">
-      <svg viewBox="0 0 360 242" role="img">
+      <svg id="flowsvg" viewBox="0 0 360 242" role="img">
         <!-- wires: solar down, battery left, grid right, shed and car below -->
         <path class="wire" d="M180 61 L180 98"/>
         <path class="wire" d="M156 122 L81 122"/>
@@ -776,38 +784,50 @@ HTML = """<!doctype html>
         <circle class="node shd" cx="88" cy="208" r="26"/>
         <text x="88" y="205" class="lbl">Shed</text>
         <text x="88" y="219" id="fn-shd" class="w">&mdash;</text>
-        <!-- the car: a Tesla, nose to the right, charge port in the rear quarter where the wire lands -->
-        <g id="fn-cargrp" transform="translate(275 203)">
-          <ellipse cx="0" cy="22" rx="60" ry="3.5" fill="rgba(0,0,0,0.5)"/>
-          <!-- body: short low nose, long raked windshield, one continuous fastback arc to a tall tail -->
-          <path d="M57 10 L59 4 Q60 -1 56 -3 L30 -7.5 Q27 -8 24 -10.5 L8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11 L-55 -6 Q-58 -3 -58 3 L-57 10 Z"
-                fill="#1b1c20" stroke="#3a3c44" stroke-width="1"/>
-          <path d="M8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11" fill="none" stroke="#4d5059" stroke-width="1.1"/>
-          <!-- glass -->
-          <path d="M26 -9 L9 -19.5 Q2 -22.5 -8 -22.5 L-16 -22.5 Q-34 -21.5 -47 -10.5 Z" fill="#272b34"/>
-          <path d="M-10 -9.5 L-11 -22" stroke="#1b1c20" stroke-width="1.8"/>
-          <path d="M-33 -9.8 L-36 -21" stroke="#1b1c20" stroke-width="1.6"/>
-          <path d="M27 -9.2 L-48 -10.2" stroke="#30333b" stroke-width="0.9"/>
-          <!-- mirror, door seams, flush handles, character line -->
-          <path d="M26 -9.5 Q29 -10.5 30 -8.5 L27 -8 Z" fill="#2a2c33"/>
-          <path d="M-12 -8.5 L-13 9" stroke="#2a2c33" stroke-width="0.8"/>
-          <path d="M-36 -9 L-37 9" stroke="#2a2c33" stroke-width="0.8"/>
-          <rect x="-3" y="-4.8" width="8" height="1.4" rx="0.7" fill="#3f424a"/>
-          <rect x="-28" y="-4.8" width="8" height="1.4" rx="0.7" fill="#3f424a"/>
-          <path d="M50 1 Q0 -1 -50 1" fill="none" stroke="#2c2e35" stroke-width="0.8"/>
-          <!-- lights -->
-          <path d="M59 -1.5 L50 -4.5 L49 -1.5 Z" fill="#f4f0dc"/>
-          <path d="M-57 -6 L-50 -10 L-49 -7.5 L-56 -3.5 Z" fill="#ff5252"/>
-          <!-- wheels in their arches -->
-          <circle cx="37" cy="9" r="12.5" fill="#10203a"/>
-          <circle cx="-37" cy="9" r="12.5" fill="#10203a"/>
-          <circle cx="37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
-          <circle cx="37" cy="10" r="6.2" fill="#30333b"/><circle cx="37" cy="10" r="4.6" fill="#262930"/><circle cx="37" cy="10" r="1.5" fill="#15161a"/>
-          <circle cx="-37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
-          <circle cx="-37" cy="10" r="6.2" fill="#30333b"/><circle cx="-37" cy="10" r="4.6" fill="#262930"/><circle cx="-37" cy="10" r="1.5" fill="#15161a"/>
+        <!-- the car: a Tesla Model Y, nose to the right, charge port in the rear quarter where the wire lands.
+             Drawn once and shown twice: at the plug, and the other car parked beside it. -->
+        <defs>
+          <g id="car-shape">
+            <ellipse cx="0" cy="22" rx="60" ry="3.5" fill="rgba(0,0,0,0.5)"/>
+            <!-- body: short low nose, long raked windshield, one continuous fastback arc to a tall tail -->
+            <path style="fill: var(--cb); stroke: var(--cs)" d="M57 10 L59 4 Q60 -1 56 -3 L30 -7.5 Q27 -8 24 -10.5 L8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11 L-55 -6 Q-58 -3 -58 3 L-57 10 Z"
+                  stroke-width="1"/>
+            <path style="stroke: var(--cr)" d="M8 -20.5 Q1 -24 -8 -24 L-16 -24 Q-36 -23 -50 -11" fill="none" stroke-width="1.1"/>
+            <!-- glass, with the dark pillars every Model Y has -->
+            <path d="M26 -9 L9 -19.5 Q2 -22.5 -8 -22.5 L-16 -22.5 Q-34 -21.5 -47 -10.5 Z" fill="#272b34"/>
+            <path d="M-10 -9.5 L-11 -22" stroke="#1b1c20" stroke-width="1.8"/>
+            <path d="M-33 -9.8 L-36 -21" stroke="#1b1c20" stroke-width="1.6"/>
+            <path d="M27 -9.2 L-48 -10.2" stroke="#30333b" stroke-width="0.9"/>
+            <!-- mirror, door seams, flush handles, character line -->
+            <path style="fill: var(--cm)" d="M26 -9.5 Q29 -10.5 30 -8.5 L27 -8 Z"/>
+            <path style="stroke: var(--cm)" d="M-12 -8.5 L-13 9" stroke-width="0.8"/>
+            <path style="stroke: var(--cm)" d="M-36 -9 L-37 9" stroke-width="0.8"/>
+            <rect style="fill: var(--ch)" x="-3" y="-4.8" width="8" height="1.4" rx="0.7"/>
+            <rect style="fill: var(--ch)" x="-28" y="-4.8" width="8" height="1.4" rx="0.7"/>
+            <path style="stroke: var(--cc)" d="M50 1 Q0 -1 -50 1" fill="none" stroke-width="0.8"/>
+            <!-- lights -->
+            <path d="M59 -1.5 L50 -4.5 L49 -1.5 Z" fill="#f4f0dc"/>
+            <path d="M-57 -6 L-50 -10 L-49 -7.5 L-56 -3.5 Z" fill="#ff5252"/>
+            <!-- wheels in their arches -->
+            <circle cx="37" cy="9" r="12.5" fill="#10203a"/>
+            <circle cx="-37" cy="9" r="12.5" fill="#10203a"/>
+            <circle cx="37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
+            <circle cx="37" cy="10" r="6.2" fill="#30333b"/><circle cx="37" cy="10" r="4.6" fill="#262930"/><circle cx="37" cy="10" r="1.5" fill="#15161a"/>
+            <circle cx="-37" cy="10" r="10" fill="#0a0a0c" stroke="#2a2c33" stroke-width="1.3"/>
+            <circle cx="-37" cy="10" r="6.2" fill="#30333b"/><circle cx="-37" cy="10" r="4.6" fill="#262930"/><circle cx="-37" cy="10" r="1.5" fill="#15161a"/>
+          </g>
+        </defs>
+        <g id="fn-cargrp" class="car" data-paint="black" transform="translate(275 203)">
+          <use href="#car-shape"/>
           <!-- charge port, lit while charging -->
           <circle id="fn-port" cx="-52" cy="-3" r="2.6" fill="#c08cff" opacity="0.25"/>
         </g>
+        <text x="275" y="172" id="fn-carname" class="lbl"></text>
+        <!-- the other car, parked off the plug (only with two cars) -->
+        <g id="fn-car2grp" class="car parked" data-paint="white" transform="translate(160 226) scale(0.5)" style="display:none">
+          <use href="#car-shape"/>
+        </g>
+        <text x="160" y="250" id="fn-car2" class="lbl"></text>
         <text x="275" y="237" id="fn-car" class="w">&mdash;</text>
       </svg>
     </div>
@@ -831,7 +851,7 @@ HTML = """<!doctype html>
       <div class="panel blue"><div class="k">Load</div><div class="value" id="load">&mdash;</div></div>
       <div class="panel"><div class="k">Grid</div><div class="value" id="grid">&mdash;</div></div>
       <div class="panel"><div class="k">Inverter</div><div class="value" id="mode">&mdash;</div></div>
-      <div class="panel"><div class="k">Car <button class="btn ghost tiny" type="button" onclick="checkCar()" title="Ask the car what it is doing now (Bluetooth; does not wake a sleeping car)">check</button></div><div class="value" id="car">&mdash;</div></div>
+      <div class="panel"><div class="k"><span id="car-k">Car</span> <button class="btn ghost tiny" type="button" onclick="checkCar()" title="Ask the car what it is doing now (Bluetooth; wakes a sleeping car)">check</button></div><div class="value" id="car">&mdash;</div><div class="hint" id="car2"></div></div>
     </div>
     <div class="panel" style="margin-top:0.75rem">
       <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem">
@@ -881,7 +901,7 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-bottom:0.75rem">
       <div class="k" id="sess-title">Charging sessions</div>
       <div style="overflow-x:auto; margin-top:0.5rem"><table id="sessions"><thead><tr>
-        <th>Started</th><th class="r">Hours</th><th class="r">Max A</th><th class="r">kWh</th><th class="r wide">From batt</th><th class="wide">Policy</th><th class="r wide">Car %</th><th>Ended because</th>
+        <th>Started</th><th id="sess-car" style="display:none">Car</th><th class="r">Hours</th><th class="r">Max A</th><th class="r">kWh</th><th class="r wide">From batt</th><th class="wide">Policy</th><th class="r wide">Car %</th><th>Ended because</th>
       </tr></thead><tbody></tbody></table></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
@@ -946,7 +966,8 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-top:0.75rem">
       <div class="k">Bluetooth via the car Pi</div>
       <p class="hint">Uses the VIN, SSH host and key path saved above. Pairing enrolls the car Pi's key in the car:
-      press it standing at the car, then tap your key card on the center console when the screen asks. Do this once.</p>
+      press it standing at the car, then tap your key card on the center console when the screen asks. Do this once per car.</p>
+      <label id="blecar-row" style="display:none">Car <select id="blecar"><option value="1">first car</option><option value="2">second car</option></select></label>
       <div class="actions">
         <button class="btn ghost" type="button" onclick="ble('link', 'Check the SSH link to the car Pi? This does not touch the car.')">Test connection to the car Pi</button>
         <button class="btn ghost" type="button" onclick="ble('reach', 'Ask the car Pi to find the car over Bluetooth?')">Find the car</button>
@@ -1081,8 +1102,25 @@ function drawFlow(s, st) {
   $('fn-car').textContent = st.other_circuit ? 'other circuit' + (st.charging ? ' \u00b7 ' + st.amps + ' A' : '') + soc : onShed ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : ((st.car || '').startsWith('away') ? 'away' + soc : 'idle' + soc));
   $('fn-car').className = onShed ? 'w' : 'w off';
   $('fn-port').setAttribute('opacity', onShed ? '1' : '0.25');
+  const cars = st.cars || [], here = cars[0] || {}, parked = cars[1];
+  $('fn-cargrp').dataset.paint = here.paint || 'black';
+  $('fn-carname').textContent = parked ? here.name || '' : '';
+  $('fn-car2grp').style.display = parked ? '' : 'none';
+  if (parked) $('fn-car2grp').dataset.paint = parked.paint || 'white';
+  $('fn-car2').textContent = parked ? parkedWords(parked) : '';
+  $('flowsvg').setAttribute('viewBox', '0 0 360 ' + (parked ? 254 : 242));
   $('fn-inv').textContent = s.inverter_mode === 'B' ? 'battery' : (s.inverter_mode === 'L' ? 'GRID' : (s.inverter_mode_name || '\\u2014'));
   $('fn-inv').className = 'w ' + (s.inverter_mode === 'B' ? 'ok' : (s.inverter_mode ? 'bad' : 'off'));
+}
+// The car that is not on the plug, in a few words under its picture.
+function parkedWords(c) {
+  const n = c.car || '', soc = c.car_soc != null ? ' · ' + Math.round(c.car_soc) + ' %' : '';
+  if (n.startsWith('away')) return 'away' + soc;
+  if (n.startsWith('disconnected')) return 'unplugged' + soc;
+  if (n.startsWith('complete')) return 'full' + soc;
+  if (n.startsWith('charging')) return 'charging elsewhere' + soc;
+  if (n.startsWith('stopped')) return 'plugged in elsewhere' + soc;
+  return n ? n.split(',')[0] + soc : 'not checked yet';
 }
 // The battery pill in the header and the page title: the bank's percentage on every
 // tab, the last reading with its time when the inverter is quiet, the car only while it charges.
@@ -1112,7 +1150,7 @@ function headline(st, chargerStale) {
   if (tag === 'starting') return 'Starting up, waiting for the first inverter reading';
   if (tag === 'no_data') return 'No inverter data' + since;
   if (tag === 'hard') return (st.charging ? 'Stopping: ' : 'Holding off: ') + r.replace(/^(HARD STOP|holding off): /, '') + since;
-  if (tag === 'car') return 'Car ' + carWords(st) + since;
+  if (tag === 'car') return ((st.cars || []).length > 1 ? esc(st.car_name || 'Car') : 'Car') + ' ' + carWords(st) + since;
   if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + since;
   if (tag === 'cooldown') return (st.charging ? 'Would stop, waiting out the cooldown' : 'Enough sun, waiting out the start/stop cooldown') + since;
   if (tag === 'stop') return 'Stopping: not enough sun (below ' + Math.round(st.keep_watts || 0) + ' W)';
@@ -1196,6 +1234,9 @@ async function tick() {
     const zeroDown = (st.car || '').startsWith('zero offline');
     $('car').textContent = chargerStale ? '\\u2014' : (zeroDown ? 'Car Pi offline' : (st.charging ? st.amps + ' A' + (st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' + (st.car_limit ? ' of ' + st.car_limit : '') : '') : carWords(st)));
     $('car').className = 'value ' + (zeroDown ? 'bad' : (st.charging && !chargerStale ? 'ok' : ''));
+    const others = (st.cars || []).slice(1);
+    $('car-k').textContent = others.length ? (st.car_name || 'Car') : 'Car';
+    $('car2').textContent = chargerStale ? '' : others.map(c => c.name + ': ' + carWords(c)).join('; ');
     paused = !!st.paused;
     $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
     $('pausefor').style.display = paused ? 'none' : '';
@@ -1366,12 +1407,14 @@ async function loadStats() {
   $('why').innerHTML = t.days ? why.join('') : '<div class="hint">Nothing yet.</div>';
   const sess = h.sessions || [];
   $('sess-title').textContent = 'Charging sessions, ' + label + (sess.length ? ' (' + sess.length + (sess.length >= 60 ? '+' : '') + ')' : '');
+  const named = sess.some(s => s.car);
+  $('sess-car').style.display = named ? '' : 'none';
   const carPct = s => s.car_soc_start == null ? '—' : s.car_soc_start + (s.car_soc_end != null ? ' \u2192 ' + s.car_soc_end : '');
   $('sessions').querySelector('tbody').innerHTML = sess.map(s =>
-    '<tr><td class="nw">' + esc(s.time.replace('T', ' ')) + (s.adopted ? ' <span class="hint">(started by the car)</span>' : '') + '</td><td class="r">' + s.hours.toFixed(2) +
+    '<tr><td class="nw">' + esc(s.time.replace('T', ' ')) + (s.adopted ? ' <span class="hint">(started by the car)</span>' : '') + '</td>' + (named ? '<td class="nw">' + esc(s.car || '') + '</td>' : '') + '<td class="r">' + s.hours.toFixed(2) +
     '</td><td class="r">' + s.amps_max + '</td><td class="r"><b>' + kwh(s.car_kwh) + '</b></td><td class="r wide">' + kwh(s.car_from_batt_kwh) +
     '</td><td class="wide">' + esc(s.battery_mode || '') + '</td><td class="r wide">' + carPct(s) + '</td><td title="' + esc(s.ended_detail || '') + '">' + esc(s.ended || 'still charging') + '</td></tr>'
-  ).join('') || '<tr><td colspan="8">No sessions in this range.</td></tr>';
+  ).join('') || '<tr><td colspan="9">No sessions in this range.</td></tr>';
   const evs = h.events || [];
   $('ev-title').textContent = 'Events, ' + label + (evs.length >= 80 ? ' (latest 80; download the CSV for all)' : '');
   $('events').querySelector('tbody').innerHTML = evs.map(e =>
@@ -1447,6 +1490,10 @@ async function loadSettings() {
     }
   }
   $('sysfields').innerHTML = html + (group ? '</div></details>' : '');
+  const sys = Object.fromEntries(schema.system.map(f => [f.key, f.value]));
+  $('blecar-row').style.display = sys['tesla.vin2'] ? '' : 'none';
+  $('blecar').options[0].text = sys['tesla.name'] || 'first car';
+  $('blecar').options[1].text = sys['tesla.name2'] || 'second car';
 }
 async function saveSystem(ev) {
   ev.preventDefault();
@@ -1549,7 +1596,7 @@ async function joinWifi(ev) {
 async function ble(what, question) {
   if (!confirm(question)) return;
   const box = $('blemsg'); box.style.display = 'block'; box.className = ''; box.textContent = 'working, up to 90 seconds\\u2026';
-  try { const r = await postJSON('/api/ble', {what}); box.textContent = r.result; box.className = 'ok'; }
+  try { const r = await postJSON('/api/ble', {what, car: $('blecar').value}); box.textContent = r.result; box.className = 'ok'; }
   catch (e) { box.textContent = e.message; box.className = 'bad'; }
 }
 async function piAction(action, question) {
@@ -2016,7 +2063,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/wifi/forget":
                 self._json({"result": pi.wifi_forget(body.get("ssid"))})
             elif path == "/api/ble":
-                self._json({"result": pi.ble_action(load_config(), str(body.get("what", "")))})
+                self._json({"result": pi.ble_action(load_config(), str(body.get("what", "")), str(body.get("car", "1")))})
             else:
                 self._json({"error": "not found"}, 404)
         except (ValueError, TypeError) as exc:

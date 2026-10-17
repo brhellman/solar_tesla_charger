@@ -307,18 +307,19 @@ def zero_link(config: dict[str, Any], timeout: float = 20) -> str:
     return proc.stdout.strip()
 
 
-def ble_action(config: dict[str, Any], what: str) -> str:
-    """Run tesla-control on the car Pi the same way the charger does, for setup checks."""
+def ble_action(config: dict[str, Any], what: str, car: str = "1") -> str:
+    """Run tesla-control on the car Pi the same way the charger does, for setup checks.
+    car: "1" or "2", which car's VIN (two cars share the outlet, each needs the key paired)."""
     if what == "link":
         return zero_link(config)
     if what not in BLE_ACTIONS:
         raise ValueError("unknown Bluetooth action")
     args, needs_key, timeout = BLE_ACTIONS[what]
     ble = config["tesla_api"].get("ble", {})
-    vin = str(config["tesla"].get("vin", ""))
+    vin = str(config["tesla"].get("vin2" if car == "2" else "vin", ""))
     key_file = str(ble.get("key_file", ""))
     if not vin or vin.startswith("YOUR"):
-        raise ValueError("enter the Tesla VIN under Car connection and save first")
+        raise ValueError(f"enter the {'second car' if car == '2' else 'Tesla'} VIN under Car connection and save first")
     if not key_file:
         raise ValueError("enter the Bluetooth private key path under Car connection and save first")
     public = os.path.join(os.path.dirname(key_file), "public.pem")

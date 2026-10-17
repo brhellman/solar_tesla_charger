@@ -1830,8 +1830,10 @@ class Handler(BaseHTTPRequestHandler):
         return bool(morsel) and check_session(morsel.value)
 
     def _cookie(self, value: str, max_age: int) -> dict[str, str]:
+        # Lax, not Strict: an iPhone Home Screen app opens its page as if from nowhere, so Strict kept the
+        # cookie back and asked for the password at every launch. Lax still keeps other sites' POSTs out.
         secure = "; Secure" if self.secure else ""
-        return {"Set-Cookie": f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Strict{secure}"}
+        return {"Set-Cookie": f"{COOKIE}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax{secure}"}
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]

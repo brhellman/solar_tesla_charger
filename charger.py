@@ -836,6 +836,8 @@ class Controller:
         state, old = self.state, self.car_name()
         if state.bonus:
             self._end_bonus(now, "another car is on the plug")
+        if state.fast:
+            self._end_fast("another car is on the plug")
         state.swap_car(vin)
         self.tesla = Tesla(self.config, vin)
         state.last_error = ""
@@ -899,8 +901,10 @@ class Controller:
             if charging_state == "Disconnected":
                 saved["full_amps_done"] = False
                 continue
-            if self._circuit_mismatch(snap, other_car=True) and not state.car_note.startswith(("disconnected", "away")):
-                # Plugged into a house circuit, while the car we know may still be on the shed plug.
+            if self._plug_mismatch(snap) or (self._circuit_mismatch(snap, other_car=True)
+                                             and not state.car_note.startswith(("disconnected", "away"))):
+                # Plugged into a house circuit: its own volts or plug say so for certain, or the shed
+                # panel's load says so while the car we know may still be on the shed plug.
                 saved["full_amps_done"] = self._full_amps(tesla, snap, bool(saved.get("full_amps_done")), car["name"])
                 state.save()
                 continue
@@ -1218,10 +1222,12 @@ class Controller:
         state.car_note = self._note(charging_state, state.car_soc, state.car_limit)
         self._end_step(snap, now)
         self._check_circuit(charging_state, snap, now)
-        if state.other_circuit and not state.fast:
+        if state.other_circuit:
             state.full_amps_done = self._full_amps(self.tesla, snap, state.full_amps_done, self.car_name())
         state.save()
-        if state.other_circuit and not state.fast:
+        if state.other_circuit:
+            # Nothing of ours goes to a car on another circuit, fast charge included: the shed
+            # cannot see or feed it, so there is no charging to manage.
             if state.charging:
                 # Not our session: the car draws from another circuit. Forget it without a stop.
                 log(f"car is on another circuit ({state.other_circuit}); leaving it alone")
@@ -1276,12 +1282,9 @@ class Controller:
             self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
             state.other_circuit = ""
 
-    def _circuit_mismatch(self, snap: dict[str, Any], other_car: bool = False) -> str:
-        """What says the car is not on the shed circuit ('' = everything fits the shed). The car's own
-        numbers first (its volts and the most amps its plug allows), then the shed panel: the shed is
-        a subpanel fed only by the inverter, so a car charging on the shed outlet shows in the inverter's
-        load, and one whose draw the load does not show is on some other circuit. other_car: this is
-        not the car on the plug, so a session of ours on the shed outlet is taken out of the load first."""
+    def _plug_mismatch(self, snap: dict[str, Any]) -> str:
+        """What the car's own numbers say for certain: charging volts far from the shed's, or a plug
+        that allows more amps than the shed circuit, mean it is not on the shed outlet."""
         tesla = self.config["tesla"]
         volts, max_amps = float(snap.get("volts") or 0), int(snap.get("max_amps") or 0)
         shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
@@ -1289,6 +1292,19 @@ class Controller:
             return f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
         if max_amps > circuit:
             return f"its plug allows {max_amps} A, the shed circuit {circuit} A"
+        return ""
+
+    def _circuit_mismatch(self, snap: dict[str, Any], other_car: bool = False) -> str:
+        """What says the car is not on the shed circuit ('' = everything fits the shed). The car's own
+        numbers first (its volts and the most amps its plug allows), then the shed panel: the shed is
+        a subpanel fed only by the inverter, so a car charging on the shed outlet shows in the inverter's
+        load, and one whose draw the load does not show is on some other circuit. other_car: this is
+        not the car on the plug, so a session of ours on the shed outlet is taken out of the load first."""
+        tesla = self.config["tesla"]
+        volts, shed_volts = float(snap.get("volts") or 0), float(tesla["charge_voltage"])
+        why = self._plug_mismatch(snap)
+        if why:
+            return why
         if not other_car and self.state.steps_other:
             return self.state.steps_other
         plant, state = self.last_plant, self.state
@@ -1518,6 +1534,15 @@ class Controller:
             decision.reason += f" ({error})"
         self._report(plant, decision, settings, result, "", now)
 
+    def _end_fast(self, why: str) -> None:
+        state = self.state
+        FAST_PATH.unlink(missing_ok=True)
+        state.fast = False
+        state.charging, state.amps = False, 0
+        state.save()
+        log(f"fast charge ended: {why}")
+        self.event("service", f"fast charge ended: {why}")
+
     def fast_charge(self, now: float) -> bool:
         """Dashboard fast charge: as many amps as the plug allows, grid or not, until the car is
         full or unplugged or it is turned off. True when it decided this loop."""
@@ -1553,6 +1578,11 @@ class Controller:
             why = "car unplugged" if note.startswith("disconnected") else "car is full"
             log(f"fast charge ended: {why}")
             self.event("service", f"fast charge ended: {why}")
+            return False
+        if state.other_circuit:
+            # Fast charge is for the shed outlet. A car on a house circuit already charges as fast as
+            # its plug allows and is left alone: no starts, stops or amps from here.
+            self._end_fast(f"car is on another circuit ({state.other_circuit}); leaving it alone")
             return False
         result = ""
         if state.away:

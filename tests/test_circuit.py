@@ -74,14 +74,14 @@ def test_inverter_load_tells_too() -> None:
 
 
 def test_fast_charge_runs_at_the_plug_limit_and_ends_when_full() -> None:
-    c = controller(car_max_amps=32, other_circuit="236 V", car_volts=236)
+    c = controller(car_max_amps=12, car_volts=118)
     c.reader.read = lambda: (plant(0, 0, soc=48, pv=0), "")
     charger.FAST_PATH.write_text("fast\n")
     os.utime(charger.FAST_PATH, (NOON - 10, NOON - 10))
     c.state.car_soc_time = NOON
     assert c.fast_charge(NOON)
-    assert c.sent == [("start", 32)] and c.state.charging and c.state.fast, c.sent
-    assert c.fast_charge(NOON + 10) and c.sent == [("start", 32)]  # holding, no repeat
+    assert c.sent == [("start", 12)] and c.state.charging and c.state.fast, c.sent
+    assert c.fast_charge(NOON + 10) and c.sent == [("start", 12)]  # holding, no repeat
     # The car says it is full: fast charge ends, the file goes.
     c.state.car_note, c.state.car_soc_time = "complete, 70% of 70%", NOON + 20
     assert not c.fast_charge(NOON + 20)
@@ -93,6 +93,25 @@ def test_fast_charge_turned_off_stops_once() -> None:
     charger.FAST_PATH.unlink(missing_ok=True)
     assert not c.fast_charge(NOON)
     assert c.sent == [("stop", 0)] and not c.state.fast and not c.state.charging, c.sent
+
+
+def test_fast_charge_leaves_a_car_on_another_circuit_alone() -> None:
+    """The plug car turned out to be on the 240 V house circuit: fast charge ends, nothing is sent,
+    and a car that stops there is not restarted from here (2026-10-23: starts every 10 s all evening)."""
+    c = controller(car_max_amps=32, other_circuit="234 V, the shed circuit is 120 V", car_volts=234, fast=True,
+                   car_note="stopped, 69% of 90%", car_soc_time=NOON)
+    c.reader.read = lambda: (plant(0, 0, soc=48, pv=0), "")
+    charger.FAST_PATH.write_text("fast\n")
+    os.utime(charger.FAST_PATH, (NOON - 10, NOON - 10))
+    assert not c.fast_charge(NOON)
+    assert not c.sent and not c.state.fast and not c.state.charging and not charger.FAST_PATH.exists()
+
+
+def test_fast_charge_does_not_adopt_a_car_on_another_circuit() -> None:
+    c = controller(car_max_amps=32, fast=True)
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Charging", amps=32, volts=234, pilot=32) | {"request_amps": 32}, NOON)
+    assert c.state.other_circuit and not c.state.charging and not c.sent, (c.state.other_circuit, c.sent)
 
 
 def test_old_unplugged_note_does_not_end_a_new_fast_charge() -> None:

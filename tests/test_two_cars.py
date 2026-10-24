@@ -120,6 +120,30 @@ def test_other_car_on_a_house_circuit_does_not_take_the_shed_plug() -> None:
     assert c.state.others[VIN2]["car_note"].startswith("charging")
 
 
+def test_house_circuit_car_never_takes_the_plug_even_when_ours_is_unplugged() -> None:
+    """2026-10-23 21:26: the black car was unplugged from the shed while the white car charged at
+    32 A / 234 V on the house circuit. The white car was made the plug car and adopted; a stop at the
+    house plug was then answered with starts every 10 s. Its own volts and plug say it is not here."""
+    c = controller({VIN1: snap("Disconnected", pilot=0, soc=65), VIN2: snap("Charging", amps=32, volts=234, pilot=32, soc=68)},
+                   car_note="disconnected, 65% of 70%", car_soc=65, fast=True)
+    c.last_plant = plant(0, 0, soc=90)
+    c.refresh_car(NOON)
+    st = c.state
+    assert st.car_vin == VIN1 and not st.charging, (st.car_vin, st.charging)
+    assert not FakeTesla.sent, FakeTesla.sent
+    assert st.others[VIN2]["car_note"].startswith("charging") and st.others[VIN2]["full_amps_done"]
+
+
+def test_plug_swap_ends_a_fast_charge() -> None:
+    c = controller({VIN1: snap("Disconnected", pilot=0, soc=65), VIN2: snap("Charging", amps=12, volts=120, soc=45)},
+                   car_note="disconnected, 65% of 70%", car_soc=65, fast=True)
+    charger.FAST_PATH.write_text("fast\n")
+    c.last_plant = plant(12, 0, soc=90)
+    c.refresh_car(NOON)
+    assert c.state.car_vin == VIN2 and not c.state.fast and not charger.FAST_PATH.exists()
+    assert c.state.charging and c.state.amps == 12  # adopted on the shed plug; the solar policy takes it from here
+
+
 def test_away_other_car_is_noted_not_woken() -> None:
     c = controller({VIN1: snap("Disconnected", pilot=0), VIN2: GONE}, car_note="disconnected, 50% of 70%", car_soc=50)
     c.probe_other_cars(NOON, wake=True)

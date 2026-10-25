@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS events (
   data TEXT                       -- JSON with the numbers behind it
 );
 CREATE INDEX IF NOT EXISTS events_day ON events(day);
+CREATE INDEX IF NOT EXISTS events_t ON events(t);
 CREATE TABLE IF NOT EXISTS forecast (
   day TEXT PRIMARY KEY,
   kwh_ahead REAL,                 -- the first forecast seen for this day (usually made the day before)
@@ -454,6 +455,7 @@ def day_bounds() -> tuple[str, str]:
 def today_summary() -> dict[str, Any]:
     """Today and yesterday in a few numbers, for the Live tab."""
     rows = {r["day"]: r for r in days(2)}
+    recent = sessions(2) if rows else []
     out: dict[str, Any] = {}
     for label, offset in (("today", 0), ("yesterday", 1)):
         day = (date.today() - timedelta(days=offset)).isoformat()
@@ -461,7 +463,7 @@ def today_summary() -> dict[str, Any]:
         if not r:
             out[label] = None
             continue
-        sess = [s for s in sessions(2) if s["time"].startswith(day)]
+        sess = [s for s in recent if s["time"].startswith(day)]
         out[label] = {
             "day": day, "pv_kwh": r["pv_kwh"], "car_kwh": r["car_kwh"], "car_from_batt_kwh": r["car_from_batt_kwh"],
             "sessions": len(sess), "car_hours": r["car_hours"], "soc_min": r["soc_min"], "grid_kwh": r["grid_kwh"],

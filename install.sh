@@ -133,6 +133,9 @@ if command -v nmcli >/dev/null; then
     as_user .venv/bin/python -c 'from common import new_password; print(new_password())' > hotspot.txt
   fi
   chmod 600 hotspot.txt
+  # The redirect above ran in this shell: on a first-boot install that is root, and a root-owned
+  # hotspot.txt would hide the password from the Pi tab and break the backup download.
+  [ "$(id -u)" -eq 0 ] && chown "$USER_NAME:" hotspot.txt
   HOTSPOT_PW=$(cat hotspot.txt)
   if sudo nmcli -t -f NAME con show 2>/dev/null | grep -qx shed-hotspot; then
     sudo nmcli con modify shed-hotspot 802-11-wireless.ssid "$HOTSPOT_SSID" wifi-sec.psk "$HOTSPOT_PW" >/dev/null

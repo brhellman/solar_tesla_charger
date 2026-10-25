@@ -1225,8 +1225,12 @@ class Controller:
                 # seen unplugged would be ignored all night. When the policy would charge it right
                 # now, wake it once an hour and ask.
                 state.last_wake = now
+                self._busy("waking the car (up to a minute)")
                 self.tesla.wake()
+            if self.tesla.backend == "ble":
+                self._busy("asking the car what it is doing")
             snap = self.tesla.snapshot()
+            sd_notify()
         except Exception as exc:
             snap = None
             if self._no_contact(str(exc)):
@@ -1270,8 +1274,9 @@ class Controller:
                        action="cleared", reason=f"car {charging_state.lower()}", amps=state.amps)
             state.charging, state.amps = False, 0
             state.save()
-        elif not state.charging and charging_state == "Charging":
-            # Started from the app or a schedule. Adopt it so policy applies.
+        elif not state.charging and charging_state == "Charging" and not state.released and not PAUSE_PATH.exists():
+            # Started from the app or a schedule. Adopt it so policy applies. (Not while paused: a
+            # charge started by hand under a pause is exactly what the pause is for.)
             state.charging, state.amps = True, int(snap["amps"] or 0)
             log(f"car is charging at {state.amps} A without us; taking over")
             self.event("car", f"car charging at {state.amps} A on its own; taking over", action="adopt", amps=state.amps)
@@ -1449,8 +1454,8 @@ class Controller:
     def command(self, decision: Decision, now: float) -> str:
         state = self.state
         retry = self.config["safety"]["command_retry_seconds"]
-        if state.last_error and now - state.last_command_try < retry:
-            return f"waiting to retry after: {state.last_error}"
+        if state.last_error and not decision.urgent and now - state.last_command_try < retry:
+            return f"waiting to retry after: {state.last_error}"  # a safety stop or a button never waits
         if decision.action != "stop" and self.away(now):
             return f"not commanding: {state.away}"
         state.last_command_try = now
@@ -1521,6 +1526,46 @@ class Controller:
         state.save()
         return result
 
+    def _safety_first(self, now: float) -> bool:
+        """The grid rule before anything slow. Asking the car over Bluetooth can take minutes (a wake,
+        retries, a second car), so the inverter's numbers are read and the hard stop sent first; a
+        stop never waits behind a car query. True when a stop went out this loop."""
+        config, settings, state = self.config, self.settings, self.state
+        plant, error = self.reader.read()
+        self.last_plant = plant
+        self._log_load(plant, now)
+        if not state.charging or state.other_circuit or state.away or (state.fast and not state.fast_floor):
+            return False  # nothing of ours to stop (the classic fast charge may use the grid by design)
+        if plant is None:
+            if now - self.started < float(config["safety"]["max_data_age_seconds"]) + 10:
+                return False  # just started: the reader gets a moment, as in run_once
+            decision = Decision("stop", 0, 0, f"no fresh inverter data, stopping blind ({error})", "no_data", urgent=True)
+        else:
+            hard = hard_stop_reason(plant, config)
+            if not hard:
+                return False
+            decision = Decision("stop", 0, 0, f"HARD STOP: {hard}", "hard", urgent=True)
+        if state.fast:
+            FAST_PATH.unlink(missing_ok=True)
+            state.fast = False
+            state.save()
+            log(f"fast charge ended: {decision.reason}")
+            self.event("service", f"fast charge ended: {decision.reason}", floor=state.fast_floor)
+        result = self.command(decision, now)
+        self._report(plant, decision, settings, result, "", now)
+        return True
+
+    def _busy(self, text: str) -> None:
+        """Say in status.json what the loop is doing before a slow car query, so the dashboard does not
+        read 'charger not running' meanwhile; _report clears it. Also feeds the systemd watchdog."""
+        status = load_json(STATUS_PATH, {}) or {}
+        status.update(time_epoch=time.time(), busy=text)
+        try:
+            write_json_atomic(STATUS_PATH, status)
+        except OSError:
+            pass
+        sd_notify()
+
     def run_once(self) -> None:
         self.config = config = load_config()
         self.settings = settings = load_settings(config)
@@ -1537,6 +1582,8 @@ class Controller:
         now = time.time()
         state = self.state
 
+        if self._safety_first(now):
+            return
         self.refresh_car(now)
         if self.fast_charge(now):
             return
@@ -1663,6 +1710,9 @@ class Controller:
         if state.away:
             decision = Decision("hold", 0, 0, f"fast charge: {state.away}", "fast")
         elif not state.car_max_amps:
+            if now - started > 600:
+                self._end_fast("the car did not say what its plug allows within 10 minutes (asleep or out of Bluetooth range)")
+                return False
             decision = Decision("hold", state.amps, 0, "fast charge: waiting for the car to answer", "fast")
         elif not state.charging or state.amps != state.car_max_amps:
             amps = state.car_max_amps

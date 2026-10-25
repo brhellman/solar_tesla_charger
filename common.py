@@ -192,7 +192,7 @@ def load_json(path: Path, default: Any = None) -> Any:
     try:
         with path.open(encoding="utf-8") as handle:
             return json.load(handle)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except (OSError, ValueError):  # missing, unreadable, half-written or garbage after a power cut
         return default
 
 
@@ -202,20 +202,37 @@ def write_json_atomic(path: Path, data: Any, indent: int | None = 2) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle, indent=indent)
+            handle.flush()
+            if path.parent == HERE:  # settings, config, state on the SD card: on disk before the rename
+                os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
 
 
+CONFIG_BACKUP_PATH = HERE / "config.json.bak"  # the previous config.json, kept by every dashboard save
+_config_warned = ""
+
+
 def load_config() -> dict[str, Any]:
-    """config.json, or the committed config.example.json until the first save creates it."""
-    for path in (CONFIG_PATH, CONFIG_EXAMPLE_PATH):
+    """config.json, else the copy from before the last save, else the committed config.example.json.
+    A config.json left unreadable by a power cut must not take both services down."""
+    global _config_warned
+    for path in (CONFIG_PATH, CONFIG_BACKUP_PATH, CONFIG_EXAMPLE_PATH):
         try:
             with path.open(encoding="utf-8") as handle:
-                return json.load(handle)
+                config = json.load(handle)
         except FileNotFoundError:
             continue
+        except ValueError as exc:
+            if _config_warned != path.name:
+                _config_warned = path.name
+                print(f"{path.name} is not valid JSON ({exc}); using the next best copy", flush=True)
+            continue
+        if not isinstance(config, dict):
+            continue
+        return config
     raise FileNotFoundError(f"neither {CONFIG_PATH} nor {CONFIG_EXAMPLE_PATH} exists")
 
 

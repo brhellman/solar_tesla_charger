@@ -26,6 +26,7 @@ import json
 import os
 import select
 import re
+import shutil
 import signal
 import socket
 import ssl
@@ -52,6 +53,7 @@ from urllib.parse import parse_qs, urlparse
 
 from common import (
     AUTH_PATH,
+    CONFIG_BACKUP_PATH,
     METER_PATH,
     BATTERY_MODES,
     CHECK_CAR_PATH,
@@ -1266,7 +1268,7 @@ async function tick() {
     $('fastbtn').textContent = fastPending !== null ? (fastPending ? 'Starting\u2026' : 'Stopping\u2026') : (fast ? 'Stop fast charge' : 'Fast charge');
     $('fastfor').style.display = fast ? 'none' : '';
     $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + (st.bonus ? ' + bonus' : (st.bonus_enabled ? ' \\u00b7 bonus armed' : '')) + ' \\u00b7 ' + (st.backend || '');
-    $('headline').innerHTML = headline(st, chargerStale);
+    $('headline').innerHTML = headline(st, chargerStale) + (st.busy && !chargerStale ? ' <small>\u00b7 ' + esc(st.busy) + '\u2026</small>' : '');
     $('headline').className = 'headline' + (chargerStale || st.tag === 'hard' || st.tag === 'no_data' || zeroDown ? ' bad' : '');
     $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
     showBanner(s, st, stale, chargerStale);
@@ -1964,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
             count = _query_int(self.path, "days", 30, 0, 36500)
             day_rows = history.days(count, sun)
             self._json({
-                "days": day_rows, "months": history.months(history.days(0, sun)) if count == 0 or count > 92 else [],
+                "days": day_rows, "months": history.months(day_rows if count == 0 else history.days(0, sun)) if count == 0 or count > 92 else [],
                 "totals": history.totals(day_rows), "today": history.today_curve(), "forecast": forecast.summary(),
                 "sessions": history.sessions(count)[:60], "events": history.events(count, 80),
                 "hours_labels": history.HOURS_LABELS,
@@ -2046,6 +2048,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/config":
                 before = load_config()
                 after = apply_config_update(before, body)
+                if CONFIG_PATH.exists():
+                    shutil.copy2(CONFIG_PATH, CONFIG_BACKUP_PATH)  # the copy load_config falls back to
+                    os.chmod(CONFIG_BACKUP_PATH, 0o600)
                 write_json_atomic(CONFIG_PATH, after)
                 changes = history.diff({f["key"]: f["value"] for f in config_payload(before)},
                                        {f["key"]: f["value"] for f in config_payload(after)})
@@ -2078,7 +2083,10 @@ class Handler(BaseHTTPRequestHandler):
                         tomorrow = datetime.now().replace(hour=7, minute=0, second=0, microsecond=0) + timedelta(days=1)
                         until = tomorrow.timestamp()
                     else:
-                        until = time.time() + 3600 * float(hours) if hours and float(hours) > 0 else 0.0
+                        h = float(hours or 0)
+                        if not 0 <= h <= 168 or h != h:
+                            raise ValueError("pause length must be 0 to 168 hours")
+                        until = time.time() + 3600 * h if h > 0 else 0.0
                     label = f"until {datetime.fromtimestamp(until).strftime('%a %H:%M')}" if until else "until resumed"
                     PAUSE_PATH.write_text(f"Paused from the dashboard {label}.\nuntil={until:.0f}\n", encoding="utf-8")
                     FAST_PATH.unlink(missing_ok=True)
@@ -2284,9 +2292,13 @@ def main() -> None:
             state["protocol"] = protocol
             state.update(car_meter.snapshot())
             write_files(state)
-            recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)
-            if mqtt:
-                mqtt.publish(state)
+            try:  # the history and MQTT must not count as inverter trouble (the port would be reopened)
+                recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)
+                if mqtt:
+                    mqtt.publish(state)
+            except Exception as exc:
+                if time.monotonic() - last_print >= 60:
+                    print(f"history/mqtt error: {exc}", flush=True)
             if errors:
                 print(f"inverter answers again after {errors} failed polls", flush=True)
                 if errors >= 3:

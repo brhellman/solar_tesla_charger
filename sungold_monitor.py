@@ -1508,7 +1508,7 @@ async function loadSettings() {
     if (f.group !== group) {
       html += (group ? '</div></details>' : '') + '<details class="group"><summary>' + esc(f.group) + '</summary>';
       if (f.group === 'Safety limits') html += '<p class="hint">These protect the battery and the no-grid rule. Change them only with a reason.</p>';
-      if (f.group === 'Car circuit meter') html += '<p class="hint">Optional. A PZEM-016 powered from the car circuit, its clamp around that circuit\'s hot wire, on a USB RS485 adapter in the Pi. With it the Pi measures what the car outlet draws instead of guessing from the inverter\'s load, so a heater in the shed can no longer look like the car and a car on a house plug is told apart at once. Leave it on "No meter" until the hardware is in.</p>';
+      if (f.group === 'Car circuit meter') html += '<p class="hint">Optional. A PZEM-016 powered from the car circuit, its clamp around the hot wire of that circuit, on a USB RS485 adapter in the Pi. With it the Pi measures what the car outlet draws instead of guessing from the inverter load, so a heater in the shed can no longer look like the car and a car on a house plug is told apart at once. Leave it on "No meter" until the hardware is in.</p>';
       html += '<div class="fields">';
       group = f.group;
     }
@@ -1526,7 +1526,7 @@ async function loadSettings() {
       const ports = ['auto', ...schema.ports];
       if (!ports.includes(f.value)) ports.push(f.value);
       html += '<label>' + esc(f.label) + '<select id="' + id + '">' + ports.map(p => '<option value="' + esc(p) + '"' + (p === f.value ? ' selected' : '') + '>' +
-        (p === 'auto' ? 'auto (an FTDI or other USB serial adapter that is not the inverter\'s)' : esc(p)) + '</option>').join('') + '</select></label>';
+        (p === 'auto' ? 'auto (an FTDI or other USB serial adapter, never the inverter port)' : esc(p)) + '</option>').join('') + '</select></label>';
     } else {
       const num = f.kind !== 'text';
       html += '<label>' + esc(f.label) + '<input id="' + id + '" type="' + (num ? 'number' : 'text') + '"' +

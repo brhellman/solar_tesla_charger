@@ -65,6 +65,32 @@ def pause_until() -> float:
     except (OSError, ValueError):
         pass
     return 0.0
+
+
+def fast_floor_soc() -> int:
+    """Shed battery SOC (%) at which a dashboard fast charge ends, from the FAST_CHARGE file;
+    0 = the classic fast charge: until the car is full, from the grid if needed."""
+    try:
+        for line in FAST_PATH.read_text(encoding="utf-8").splitlines():
+            if line.startswith("floor_soc="):
+                return max(0, min(100, int(float(line[10:]))))
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def markers_signature() -> tuple[Any, ...]:
+    """What the dashboard's buttons leave behind (pause, fast charge, check car): the charger loop
+    wakes early when this changes, so a button acts within a second instead of a whole loop."""
+    out = []
+    for path in (PAUSE_PATH, FAST_PATH, CHECK_CAR_PATH):
+        try:
+            out.append(path.stat().st_mtime_ns)
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
 ENERGY_PATH = HERE / "energy_log.jsonl"
 CONTROLLER_STATE_PATH = HERE / "controller_state.json"
 REPORT_PATH = HERE / "weekly_report.txt"

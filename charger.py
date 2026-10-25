@@ -43,6 +43,8 @@ from common import (
     PAUSE_PATH,
     RESTART_MARK_PATH,
     pause_until,
+    fast_floor_soc,
+    markers_signature,
     REPORT_PATH,
     RUN_DIR,
     STATUS_PATH,
@@ -181,6 +183,7 @@ class ControllerState:
     car_max_amps: int = 0  # the most the plug the car is on allows (its pilot current)
     car_volts: float = 0.0
     fast: bool = False  # a dashboard fast charge is running (FAST_PATH)
+    fast_floor: int = 0  # fast charge ends when the shed battery is down to this SOC; 0 = until full, grid allowed
     # Off the shed outlet a car charges at its plug's full amps: the Pi sets them once per plug-in
     # (a Tesla keeps the shed's solar amps for the house plug too, as it is the same place). Cleared on unplug.
     full_amps_done: bool = False
@@ -197,7 +200,8 @@ class ControllerState:
     PERSIST = ("charging", "amps", "last_start_stop", "last_amp_change", "released",
                "car_soc", "car_limit", "car_soc_time", "car_ready", "car_note",
                "bonus", "bonus_day", "bonus_retry_after", "bonus_end_reason", "car_limit_wanted", "car_limit_sent",
-               "other_circuit", "car_max_amps", "car_volts", "fast", "car_vin", "others", "full_amps_done", "steps_other", "step_fails")
+               "other_circuit", "car_max_amps", "car_volts", "fast", "fast_floor", "car_vin", "others", "full_amps_done",
+               "steps_other", "step_fails")
 
     @classmethod
     def load(cls) -> ControllerState:
@@ -1201,6 +1205,9 @@ class Controller:
                 interval = 300 if (self._start_worthy() or self._would_start(now)
                                    or any(self._would_start(now, car) for car in state.others.values())) else 1800
         wake = False
+        if state.fast and not state.car_max_amps and not state.car_note.startswith("away"):
+            # A fast charge cannot start until the car says what its plug allows: keep asking, awake.
+            interval, wake = min(interval, 30), True
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
             interval, wake = 0, True
@@ -1607,12 +1614,34 @@ class Controller:
             started = FAST_PATH.stat().st_mtime
         except OSError:
             return False
-        if not state.fast:
-            state.fast, state.released = True, False
+        floor = fast_floor_soc()
+        if not state.fast or floor != state.fast_floor:
+            state.fast, state.released, state.fast_floor = True, False, floor
             state.save()
-            log("fast charge on: as fast as the plug allows, until full or unplugged")
+            log("fast charge on: as fast as the plug allows, " + (f"until the shed battery is down to {floor}%" if floor
+                                                                   else "from the grid if needed, until full or unplugged"))
         plant, _ = self.reader.read()
         self.last_plant = plant
+        if floor:
+            # Fast from the shed only: the no-grid rule and the hard floor hold, and the charge ends at the SOC
+            # chosen on the dashboard. One urgent stop, then the solar rules are back.
+            if plant is None:
+                why = "no inverter data"
+            else:
+                hard = hard_stop_reason(plant, self.config)
+                soc = plant.battery_soc
+                why = (f"HARD STOP: {hard}" if hard
+                       else f"shed battery down to {soc:.0f}%, the floor chosen was {floor}%" if soc is not None and soc <= floor else "")
+            if why:
+                FAST_PATH.unlink(missing_ok=True)
+                state.fast = False
+                state.save()
+                log(f"fast charge ended: {why}")
+                self.event("service", f"fast charge ended: {why}", floor=floor, charging=state.charging)
+                decision = Decision("stop", 0, 0, f"fast charge ended: {why}", "fast", urgent=True)
+                result = self.command(decision, now) if state.charging and not state.other_circuit else ""
+                self._report(plant, decision, settings, result, "", now)
+                return True
         # Only an answer from the car after the button counts: an old "disconnected" must not end it.
         fresh = state.car_soc_time > started
         note = state.car_note
@@ -1638,6 +1667,7 @@ class Controller:
         elif not state.charging or state.amps != state.car_max_amps:
             amps = state.car_max_amps
             where = f"plug allows {amps} A" + (f" at {state.car_volts:.0f} V" if state.car_volts else "")
+            where += f", until the shed battery is down to {floor}%" if floor else ", from the grid if needed, until full"
             decision = Decision("start", amps, 0, f"fast charge: {where}", "fast", urgent=True)
             result = self.command(decision, now)
         else:
@@ -1705,6 +1735,7 @@ class Controller:
                 if state.charging and not state.other_circuit else 0,
                 "car_meter_watts": None if metered(plant) is None else round(metered(plant)),
                 "fast": state.fast,
+                "fast_floor": state.fast_floor if state.fast else 0,
                 "other_circuit": state.other_circuit,
                 "car_max_amps": state.car_max_amps,
                 "car_volts": state.car_volts,
@@ -1755,6 +1786,17 @@ class Controller:
             log(self.command(Decision("stop", 0, 0, "service stopping", "exit", urgent=True), time.time()))
 
 
+def wait_for_loop(seconds: float, step: float = 0.5) -> bool:
+    """Sleep until the next loop, or sooner when a dashboard button leaves a marker file. True = woken early."""
+    before = markers_signature()
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        time.sleep(min(step, max(0.0, deadline - time.monotonic())))
+        if markers_signature() != before:
+            return True
+    return False
+
+
 def set_paused(paused: bool) -> None:
     if paused:
         PAUSE_PATH.write_text(
@@ -1802,8 +1844,9 @@ def main() -> None:
             sd_notify()  # systemd restarts us if this stops arriving
             if once:
                 return
-            # run_once reloads config.json, so the interval follows the file too.
-            time.sleep(float(controller.config["safety"].get("loop_seconds", 10)))
+            # run_once reloads config.json, so the interval follows the file too. A dashboard button
+            # (pause, fast charge, check car) ends the wait early, so it acts within a second.
+            wait_for_loop(float(controller.config["safety"].get("loop_seconds", 10)))
     finally:
         if not once:
             controller.shutdown()

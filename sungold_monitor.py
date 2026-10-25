@@ -859,7 +859,7 @@ HTML = """<!doctype html>
     <div class="panel" style="margin-top:0.75rem">
       <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem">
         <span><span class="k">Charger</span> <span class="hint" id="ctl"></span></span>
-        <span class="nw"><select class="inline" id="pausefor" title="How long to pause"><option value="1">for 1 hour</option><option value="3">for 3 hours</option><option value="tomorrow">until tomorrow 7:00</option><option value="0">until I resume</option></select><button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button><button class="btn ghost" id="fastbtn" style="margin-left:0.4rem" onclick="toggleFast()" title="Charge as fast as the plug allows, from the grid if needed, until the car is full or unplugged">Fast charge</button></span>
+        <span class="nw"><select class="inline" id="pausefor" title="How long to pause"><option value="1">for 1 hour</option><option value="3">for 3 hours</option><option value="tomorrow">until tomorrow 7:00</option><option value="0">until I resume</option></select><button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button><select class="inline" id="fastfor" style="margin-left:0.4rem" title="How far a fast charge may go"><option value="0">until full, grid if needed</option></select><button class="btn ghost" id="fastbtn" onclick="toggleFast()" title="Charge as fast as the plug allows: until the car is full (from the grid if needed), or from the shed alone until its battery is down to the level you pick">Fast charge</button></span>
       </div>
       <div class="headline" id="headline">&hellip;</div>
       <details><summary class="hint">Decision details</summary><div class="reason" id="reason"></div></details>
@@ -1157,8 +1157,13 @@ function headline(st, chargerStale) {
   const since = st.since ? ' <small>since ' + hhmm(st.since) + '</small>' : '';
   const tag = st.tag || '', r = st.reason || '';
   if (st.paused) return 'Paused' + (st.pause_until ? ' until ' + hhmm(st.pause_until) : ', until you resume');
-  if (tag === 'fast') return (st.charging ? 'Fast charging at ' + st.amps + ' A' : 'Fast charge: ' + esc(r.replace(/^fast charge:? ?/, ''))) +
-    ' <small>until full or unplugged' + (st.car_volts ? ', ' + Math.round(st.car_volts) + ' V' : '') + '</small>' + since;
+  if (tag === 'fast') {
+    const soc = st.battery_soc != null ? ', shed battery now ' + Math.round(st.battery_soc) + ' %' : '';
+    const how = st.fast_floor ? 'from the shed until its battery is at ' + st.fast_floor + ' %' + soc : 'until full or unplugged, grid if needed';
+    if (!st.fast && /ended/.test(r)) return 'Fast charge ended <small>' + esc(r.replace(/^fast charge ended: /, '')) + '</small>' + since;
+    return (st.charging ? 'Fast charging at ' + st.amps + ' A' : 'Fast charge: ' + esc(r.replace(/^fast charge:? ?/, '').split(', until')[0].split(', from the grid')[0])) +
+      ' <small>' + how + (st.car_volts ? ', ' + Math.round(st.car_volts) + ' V' : '') + '</small>' + since;
+  }
   if (tag === 'other') return 'Car is on another circuit, leaving it alone <small>' + esc(st.other_circuit || '') + '</small>' + since;
   if (tag === 'starting') return 'Starting up, waiting for the first inverter reading';
   if (tag === 'no_data') return 'No inverter data' + since;
@@ -1253,10 +1258,13 @@ async function tick() {
     $('car-k').textContent = others.length ? (st.car_name || 'Car') : 'Car';
     $('car2').textContent = chargerStale ? '' : others.map(c => c.name + ': ' + carWords(c)).join('; ');
     paused = !!st.paused;
-    $('pausebtn').textContent = paused ? 'Resume' : 'Pause';
+    if (pausePending !== null && paused === pausePending) pausePending = null;  // the charger has acted on the button
+    $('pausebtn').textContent = pausePending !== null ? (pausePending ? 'Pausing\u2026' : 'Resuming\u2026') : (paused ? 'Resume' : 'Pause');
     $('pausefor').style.display = paused ? 'none' : '';
     fast = !!st.fast;
-    $('fastbtn').textContent = fast ? 'Stop fast charge' : 'Fast charge';
+    if (fastPending !== null && fast === fastPending) fastPending = null;
+    $('fastbtn').textContent = fastPending !== null ? (fastPending ? 'Starting\u2026' : 'Stopping\u2026') : (fast ? 'Stop fast charge' : 'Fast charge');
+    $('fastfor').style.display = fast ? 'none' : '';
     $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + (st.bonus ? ' + bonus' : (st.bonus_enabled ? ' \\u00b7 bonus armed' : '')) + ' \\u00b7 ' + (st.backend || '');
     $('headline').innerHTML = headline(st, chargerStale);
     $('headline').className = 'headline' + (chargerStale || st.tag === 'hard' || st.tag === 'no_data' || zeroDown ? ' bad' : '');
@@ -1268,14 +1276,29 @@ async function tick() {
 async function togglePause() {
   const hours = $('pausefor').value;
   if (!paused && !confirm('Pause solar charging ' + $('pausefor').selectedOptions[0].text + '? The Pi sends one stop, then leaves the car alone.')) return;
-  await postJSON('/api/pause', {paused: !paused, hours});
-  setTimeout(tick, 500);
+  pausePending = !paused;
+  $('pausebtn').textContent = pausePending ? 'Pausing\u2026' : 'Resuming\u2026';
+  try { await postJSON('/api/pause', {paused: !paused, hours}); } catch (e) { pausePending = null; alert(e.message); }
+  setTimeout(tick, 700);
+  setTimeout(tick, 2500);
 }
-let fast = false;
+let fast = false, fastPending = null, pausePending = null;
+for (const n of [90, 80, 70, 60, 50, 40, 30, 20]) {
+  const o = document.createElement('option'); o.value = n; o.textContent = 'from the shed until its battery is at ' + n + ' %';
+  $('fastfor').appendChild(o);
+}
+try { $('fastfor').value = localStorage.getItem('fastfor') || '0'; } catch (e) {}
+$('fastfor').onchange = () => { try { localStorage.setItem('fastfor', $('fastfor').value); } catch (e) {} };
 async function toggleFast() {
-  if (!fast && !confirm('Charge as fast as the plug allows, from the grid if needed? It ends by itself when the car is full or unplugged.')) return;
-  await postJSON('/api/fast', {on: !fast});
-  setTimeout(tick, 500);
+  const floor = Number($('fastfor').value);
+  const ask = floor ? 'Charge as fast as the plug allows from the shed, until its battery is down to ' + floor + ' %? The no-grid rule still applies; then solar rules again.'
+                    : 'Charge as fast as the plug allows, from the grid if needed? It ends by itself when the car is full or unplugged.';
+  if (!fast && !confirm(ask)) return;
+  fastPending = !fast;
+  $('fastbtn').textContent = fastPending ? 'Starting\u2026' : 'Stopping\u2026';
+  try { await postJSON('/api/fast', {on: !fast, floor}); } catch (e) { fastPending = null; alert(e.message); }
+  setTimeout(tick, 700);
+  setTimeout(tick, 2500);
 }
 let statDays = 30;
 let lastWidth = window.innerWidth, resizeTimer = null;
@@ -2068,13 +2091,19 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/fast":
                 was = FAST_PATH.exists()
                 if body.get("on"):
-                    FAST_PATH.write_text("Fast charge from the dashboard: as fast as the plug allows, until full or unplugged.\n",
+                    floor = int(float(body.get("floor") or 0))  # 0: until full, grid allowed; else: shed battery SOC to stop at
+                    if floor:
+                        hard_floor = int(load_config()["batteries"]["hard_floor_soc"])
+                        if not hard_floor <= floor <= 100:
+                            raise ValueError(f"the shed battery floor must be between {hard_floor}% (the hard floor) and 100%")
+                    label = f"until the shed battery is down to {floor}%" if floor else "from the grid if needed, until full or unplugged"
+                    FAST_PATH.write_text(f"Fast charge from the dashboard: as fast as the plug allows, {label}.\nfloor_soc={floor}\n",
                                          encoding="utf-8")
                     if PAUSE_PATH.exists():
                         PAUSE_PATH.unlink(missing_ok=True)
                     CHECK_CAR_PATH.touch()  # wake the car and read what its plug allows
                     if not was:
-                        history.event("dashboard", "service", "fast charge from the dashboard")
+                        history.event("dashboard", "service", f"fast charge from the dashboard, {label}", floor=floor)
                 else:
                     FAST_PATH.unlink(missing_ok=True)
                     if was:

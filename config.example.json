@@ -48,6 +48,12 @@
     "vin": "YOUR_VIN",
     "comment": "circuit_max_amps is the wiring limit (12 A on a 15 A receptacle). The web page can lower max amps but never raise it past this."
   },
+  "meter": {
+    "type": "none",
+    "port": "auto",
+    "modbus_address": 1,
+    "comment": "Optional watt meter on the car circuit: a PZEM-016 (RS485, 100 A CT clamp) on a USB RS485 adapter. type pzem016 turns it on; port auto takes the first FTDI/USB serial port that is not the inverter's. With a meter the Pi knows for certain whether the car draws from the shed, instead of guessing from the inverter's load. See meter.py."
+  },
   "safety": {
     "loop_seconds": 10,
     "max_data_age_seconds": 30,

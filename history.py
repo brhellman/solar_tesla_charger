@@ -92,6 +92,8 @@ ADDED_COLUMNS = (
     ("car_off_secs", "REAL"),     # car unplugged or at its limit
     ("low_secs", "REAL"),         # not charging: not enough sun to start
     ("batt_blocked_secs", "REAL"),  # battery policy refused to assist (SOC low or sun down)
+    ("car_meter_wh", "REAL"),     # measured by the car-circuit meter (NULL without one); car_wh uses it when present
+    ("car_meter_secs", "REAL"),   # seconds of the slot the meter was read
 )
 
 WH_KEYS = ("pv1_wh", "pv2_wh", "pv_wh", "load_wh", "grid_wh", "batt_in_wh", "batt_out_wh", "car_wh", "car_from_batt_wh")
@@ -213,6 +215,12 @@ class Recorder:
         charging = bool(car.get("charging")) and fresh
         amps = int(car.get("amps") or 0) if charging else 0
         car_w = amps * float(config["tesla"]["charge_voltage"]) * float(config["tesla"].get("phases", 1))
+        meter_w = state.get("car_meter_watts")
+        if meter_w is not None and now - float(state.get("car_meter_time") or 0) < 60:
+            # A meter on the car circuit: whatever the car outlet draws is the car, measured, not estimated.
+            car_w = max(0.0, float(meter_w))
+        else:
+            meter_w = None
         pv_for_car = max(0.0, min(car_w, pv - float(config["inverter"]["idle_watts"])))
         tag = str(car.get("tag") or "") if fresh else "no_data"
         a = self.acc
@@ -226,6 +234,9 @@ class Recorder:
             ("car_wh", car_w), ("car_from_batt_wh", car_w - pv_for_car),
         ):
             a[key] = a.get(key, 0.0) + watts * h
+        if meter_w is not None:
+            a["car_meter_wh"] = a.get("car_meter_wh", 0.0) + car_w * h
+            a["car_meter_secs"] = a.get("car_meter_secs", 0.0) + dt
         a["pv_w_max"] = max(a.get("pv_w_max", 0.0), pv)
         a["load_w_max"] = max(a.get("load_w_max", 0.0), float(state.get("load_watts") or 0))
         a["pv1_v_max"] = max(a.get("pv1_v_max", 0.0), float(state.get("pv1_voltage") or 0))
@@ -280,6 +291,8 @@ class Recorder:
             temp_c=round(a["temp_c"], 1) if "temp_c" in a else None,
             ambient_c=round(a["ambient_sum"] / a["ambient_secs"], 1) if a.get("ambient_secs") else None,
             car_soc=a.get("car_soc"), car_limit=a.get("car_limit"),
+            car_meter_wh=round(a["car_meter_wh"], 3) if "car_meter_wh" in a else None,
+            car_meter_secs=round(a["car_meter_secs"], 1) if "car_meter_secs" in a else None,
             battery_mode=a["policies"].most_common(1)[0][0] if a.get("policies") else None,
             mode=a["modes"].most_common(1)[0][0],
         )
@@ -317,6 +330,7 @@ SELECT day,
   SUM(batt_in_wh) batt_in_wh, SUM(batt_out_wh) batt_out_wh,
   MIN(batt_v_min) batt_v_min, MAX(batt_v_max) batt_v_max, MIN(soc_min) soc_min, MAX(soc) soc_max,
   SUM(car_wh) car_wh, SUM(car_from_batt_wh) car_from_batt_wh, MAX(car_amps_max) car_amps_max, SUM(car_secs) car_secs,
+  SUM(car_meter_wh) car_meter_wh, SUM(car_meter_secs) car_meter_secs,
   SUM(nodata_secs) nodata_secs, SUM(hard_secs) hard_secs, SUM(paused_secs) paused_secs,
   SUM(car_off_secs) car_off_secs, SUM(low_secs) low_secs, SUM(batt_blocked_secs) batt_blocked_secs,
   MAX(temp_c) temp_max, MIN(ambient_c) ambient_min, MAX(ambient_c) ambient_max,
@@ -344,7 +358,7 @@ def days(count: int, sun_min_watts: float = 200) -> list[dict[str, Any]]:
     for r in rows:
         ahead = fc.get(r["day"])  # the day-ahead forecast is the fair comparison with what the sun did
         r["forecast_kwh"] = round(ahead, 2) if ahead is not None else None
-        for key in ("sun_secs", "secs", *SECS_KEYS):
+        for key in ("sun_secs", "secs", "car_meter_secs", *SECS_KEYS):
             name = "hours_recorded" if key == "secs" else key[:-5] + "_hours"
             r[name] = round((r.pop(key) or 0) / 3600, 2)
         for k, v in list(r.items()):

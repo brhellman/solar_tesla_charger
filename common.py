@@ -43,6 +43,7 @@ LIVE_PATH = RUN_DIR / "live_watts.json"
 STATUS_PATH = RUN_DIR / "status.json"
 LOG_PATH = RUN_DIR / "charger.log"
 INVERTER_STATE_PATH = RUN_DIR / "sungold_state.json"
+METER_PATH = RUN_DIR / "car_meter.json"  # the latest reading of the car-circuit meter (meter.py)
 
 # Persistent, written rarely
 CONFIG_PATH = HERE / "config.json"  # holds the car token and VIN once set; kept out of git
@@ -292,6 +293,12 @@ PROTOCOLS = {
     "pi30": "Voltronic PI30: QPIGS over USB HID or RS232 at 2400 baud",
 }
 
+# The car-circuit meter (meter.py). Choices are repeated here so the web page needs no import of pyserial.
+METER_TYPES = {
+    "none": "No meter on the car circuit (the inverter's load is the only guide)",
+    "pzem016": "PZEM-016 with a CT clamp on the car circuit, over an RS485 USB adapter",
+}
+
 VIN_PATTERN = r"[A-HJ-NPR-Z0-9]{17}"
 NAME_PATTERN = r"[\w .'()-]{0,30}"
 PAINTS = {"black": "Black", "white": "White", "gray": "Gray", "blue": "Blue", "red": "Red"}
@@ -313,6 +320,9 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Inverter", ("inverter", "protocol"), "choice", "How the inverter talks", {"choices": PROTOCOLS}),
     ("Inverter", ("inverter", "modbus_address"), "int", "Modbus address (inverter menu item 30)", {"min": 1, "max": 247}),
     ("Inverter", ("inverter", "modbus_baud"), "int", "Modbus baud rate (9600 unless told otherwise)", {"min": 1200, "max": 115200}),
+    ("Car circuit meter", ("meter", "type"), "choice", "Watt meter on the car circuit", {"choices": METER_TYPES, "default": "none"}),
+    ("Car circuit meter", ("meter", "port"), "port", "RS485 adapter port", {"default": "auto"}),
+    ("Car circuit meter", ("meter", "modbus_address"), "int", "Meter Modbus address (1 out of the box)", {"min": 1, "max": 247, "default": 1}),
     ("Car connection", ("tesla_api", "backend"), "choice", "How the Pi commands the car", {"choices": BACKENDS}),
     ("Car connection", ("tesla", "vin"), "text", "Tesla VIN", {"pattern": r"[A-HJ-NPR-Z0-9]{17}|YOUR_VIN", "upper": True}),
     ("Car connection", ("tesla", "name"), "text", "Car name, e.g. Black Model Y", {"pattern": NAME_PATTERN, "default": ""}),
@@ -411,6 +421,10 @@ def apply_config_update(config: dict[str, Any], data: dict[str, Any]) -> dict[st
                 raise ValueError(f"{label}: unknown choice")
         elif kind == "bool":
             value = bool(value)
+        elif kind == "port":
+            value = str(value or "auto").strip()
+            if not PORT_PATTERN.match(value):
+                raise ValueError(f"{label}: must be auto, /dev/ttyUSBN, /dev/ttyACMN or /dev/serial/by-id/...")
         elif kind == "text":
             value = str(value or "").strip()
             if opts.get("upper"):

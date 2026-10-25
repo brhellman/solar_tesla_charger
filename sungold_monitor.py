@@ -43,6 +43,7 @@ from typing import Any
 
 import forecast
 import history
+import meter
 import pi
 import tls
 import io
@@ -51,6 +52,7 @@ from urllib.parse import parse_qs, urlparse
 
 from common import (
     AUTH_PATH,
+    METER_PATH,
     BATTERY_MODES,
     CHECK_CAR_PATH,
     FAST_PATH,
@@ -113,13 +115,7 @@ SRNE_CHARGE_STATES = {0: "not charging", 1: "quick charge", 2: "constant voltage
 # ---------------------------------------------------------------- SRNE Modbus RTU
 
 
-def crc16_modbus(data: bytes) -> bytes:
-    crc = 0xFFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xA001 if crc & 1 else crc >> 1
-    return struct.pack("<H", crc)
+crc16_modbus = meter.crc16_modbus  # the PZEM-016 car-circuit meter speaks the same Modbus RTU
 
 
 class ModbusError(RuntimeError):
@@ -414,11 +410,17 @@ def parse_qpigs(payload: str, mode: str | None) -> dict[str, Any]:
     }
 
 
-def find_port(protocol: str = "srne") -> str | None:
-    """SRNE: the USB-B port is a serial converter. PI30: USB-B HID first, then serial."""
+def find_port(protocol: str = "srne", avoid: str | None = None) -> str | None:
+    """SRNE: the USB-B port is a serial converter. PI30: USB-B HID first, then serial.
+
+    avoid is the car-circuit meter's port when one is named in config. An FTDI adapter (the meter's
+    RS485 link) is taken last, so the inverter's own converter wins when both are plugged in."""
     order = ("/dev/ttyUSB", "/dev/ttyACM") if protocol == "srne" else ("/dev/hidraw", "/dev/ttyUSB", "/dev/ttyACM")
+    skip = os.path.realpath(avoid) if avoid else None
+    ports = [p for p in list_ports() if not skip or os.path.realpath(p) != skip]
+    ports.sort(key=lambda p: "FTDI" in p.upper())
     for prefix in order:
-        for port in list_ports():
+        for port in ports:
             if port.startswith(prefix):
                 return port
     return None
@@ -526,6 +528,7 @@ LIVE_KEYS = (
     "pv_watts", "battery_soc", "battery_volts", "load_watts",
     "grid_import_watts", "grid_active", "inverter_mode", "time_epoch",
     "charge_watts", "battery_charge_amps", "battery_discharge_amps",  # the bonus probe watches the battery's net power
+    "car_meter_watts", "car_meter_time", "car_meter_volts", "car_meter_amps",  # the car-circuit meter, when there is one
 )  # fmt: skip
 
 
@@ -848,7 +851,7 @@ HTML = """<!doctype html>
       </div>
     </div>
     <div class="grid">
-      <div class="panel blue"><div class="k">Load</div><div class="value" id="load">&mdash;</div></div>
+      <div class="panel blue"><div class="k">Load</div><div class="value" id="load">&mdash;</div><div class="hint" id="loadsub"></div></div>
       <div class="panel"><div class="k">Grid</div><div class="value" id="grid">&mdash;</div></div>
       <div class="panel"><div class="k">Inverter</div><div class="value" id="mode">&mdash;</div></div>
       <div class="panel"><div class="k"><span id="car-k">Car</span> <button class="btn ghost tiny" type="button" onclick="checkCar()" title="Ask the car what it is doing now (Bluetooth; wakes a sleeping car)">check</button></div><div class="value" id="car">&mdash;</div><div class="hint" id="car2"></div></div>
@@ -926,7 +929,7 @@ HTML = """<!doctype html>
         <a class="btn ghost" href="/api/history.csv?step=sessions&days=0">All charging sessions</a>
         <a class="btn ghost" href="/api/history.csv?step=events&days=0">All events</a>
       </div>
-      <p class="hint">Car energy is estimated from the amps the charger asked for (amps &times; charge voltage), not measured, so it reads a little high while the car tapers off near its limit. Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates and are never pruned. Each 5-minute row has PV per inverter input, load, grid, battery in and out, car, voltages, SOC, temperatures, the car's SOC, the battery policy in force and what the charger was doing. On the Pi, <code>python3 history.py --days 30 --events</code> prints the same.</p>
+      <p class="hint">Car energy is measured when a meter is on the car circuit (Settings &rsaquo; Car circuit meter; the <code>car_meter_wh</code> column says how much of a row was measured). Without one it is estimated from the amps the charger asked for (amps &times; charge voltage), so it reads a little high while the car tapers off near its limit. Kept in <code>history.db</code> in the app folder, with a daily copy in <code>history.db.bak</code>. Both survive updates and are never pruned. Each 5-minute row has PV per inverter input, load, grid, battery in and out, car, voltages, SOC, temperatures, the car's SOC, the battery policy in force and what the charger was doing. On the Pi, <code>python3 history.py --days 30 --events</code> prints the same.</p>
     </div>
   </section>
   <section id="settings" class="view">
@@ -1068,8 +1071,9 @@ function drawFlow(s, st) {
   const w = v => Math.round(v || 0) + ' W';
   const pv = s.pv_watts || 0;
   const load = s.load_watts || 0;
-  const onShed = st.charging && !st.other_circuit;  // a car on a house circuit is not drawn from the shed
-  const car = onShed ? (st.car_watts || 0) : 0;
+  const metered = meterFresh(s);  // a meter on the car circuit measures the car's draw, whatever the charger believes
+  const onShed = metered ? s.car_meter_watts >= 100 : (st.charging && !st.other_circuit);  // a car on a house circuit is not drawn from the shed
+  const car = metered ? (s.car_meter_watts || 0) : (onShed ? (st.car_watts || 0) : 0);
   const shed = Math.max(0, load - car);
   const grid = s.grid_import_watts || 0;
   const battIn = (s.charge_watts != null) ? s.charge_watts : (s.battery_charge_amps || 0) * (s.battery_volts || 0);
@@ -1099,7 +1103,7 @@ function drawFlow(s, st) {
   $('fn-grd').className = grid >= 15 || s.grid_active ? 'w bad' : 'w off';
   $('fn-shd').textContent = w(shed);
   const soc = st.car_soc != null ? ' \\u00b7 ' + Math.round(st.car_soc) + ' %' : '';
-  $('fn-car').textContent = st.other_circuit ? 'other circuit' + (st.charging ? ' \u00b7 ' + st.amps + ' A' : '') + soc : onShed ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : ((st.car || '').startsWith('away') ? 'away' + soc : 'idle' + soc));
+  $('fn-car').textContent = st.other_circuit && !onShed ? 'other circuit' + (st.charging ? ' \u00b7 ' + st.amps + ' A' : '') + soc : onShed ? w(car) + (st.amps ? ' \\u00b7 ' + st.amps + ' A' : '') + soc : ((st.car || '').startsWith('zero offline') ? 'offline' : ((st.car || '').startsWith('away') ? 'away' + soc : 'idle' + soc));
   $('fn-car').className = onShed ? 'w' : 'w off';
   $('fn-port').setAttribute('opacity', onShed ? '1' : '0.25');
   const cars = st.cars || [], here = cars[0] || {}, parked = cars[1];
@@ -1138,6 +1142,15 @@ function showSoc(s, st, stale, asOf) {
   document.title = title + ' \\u00b7 Shed Solar';
 }
 const hhmm = t => t ? new Date(t * 1000).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}) : '';
+// The car-circuit meter (Settings > Car circuit meter): fresh = a reading in the last minute.
+function meterFresh(s) { return s.car_meter_watts != null && s.car_meter_time && Date.now() / 1000 - s.car_meter_time < 60; }
+function meterWords(s) {
+  const status = s.car_meter_status;
+  if (!status || status === 'off') return '';
+  if (meterFresh(s)) return 'Car outlet ' + Math.round(s.car_meter_watts) + ' W \u00b7 ' + (s.car_meter_volts || 0).toFixed(0) + ' V ' +
+    (s.car_meter_amps || 0).toFixed(1) + ' A' + (status !== 'ok' ? ' \u00b7 ' + status : '') + (s.car_meter_wh_total != null ? ' \u00b7 meter total ' + (s.car_meter_wh_total / 1000).toFixed(1) + ' kWh' : '');
+  return 'Car outlet meter: ' + status;
+}
 // One sentence for the Charger panel, from the decision tag. The raw reason stays under "details".
 function headline(st, chargerStale) {
   if (chargerStale) return 'Charger not running';
@@ -1226,6 +1239,8 @@ async function tick() {
     $('pv2').title = s.pv2_status || '';
     $('pvpct').textContent = rated ? Math.round(100 * (s.pv_watts || 0) / rated) + ' % of ' + rated + ' W rated' : '';
     $('load').textContent = (s.load_watts || 0).toFixed(0) + ' W';
+    $('loadsub').textContent = meterWords(s);
+    $('loadsub').className = 'hint' + (s.car_meter_status && s.car_meter_status !== 'ok' && s.car_meter_status !== 'off' ? ' bad' : '');
     $('grid').textContent = s.grid_active ? 'IN USE ' + gi.toFixed(0) + ' W' : 'not used';
     $('grid').className = 'value ' + (s.grid_active || gi > 50 ? 'bad' : 'ok');
     $('mode').textContent = s.inverter_mode_name || '\\u2014';
@@ -1470,6 +1485,7 @@ async function loadSettings() {
     if (f.group !== group) {
       html += (group ? '</div></details>' : '') + '<details class="group"><summary>' + esc(f.group) + '</summary>';
       if (f.group === 'Safety limits') html += '<p class="hint">These protect the battery and the no-grid rule. Change them only with a reason.</p>';
+      if (f.group === 'Car circuit meter') html += '<p class="hint">Optional. A PZEM-016 powered from the car circuit, its clamp around that circuit\'s hot wire, on a USB RS485 adapter in the Pi. With it the Pi measures what the car outlet draws instead of guessing from the inverter\'s load, so a heater in the shed can no longer look like the car and a car on a house plug is told apart at once. Leave it on "No meter" until the hardware is in.</p>';
       html += '<div class="fields">';
       group = f.group;
     }
@@ -1483,6 +1499,11 @@ async function loadSettings() {
     } else if (f.kind === 'secret') {
       html += '<label>' + esc(f.label) + '<input type="password" autocomplete="off" id="' + id + '" placeholder="' +
         (f.value ? 'saved; leave blank to keep' : 'not set') + '"></label>';
+    } else if (f.kind === 'port') {
+      const ports = ['auto', ...schema.ports];
+      if (!ports.includes(f.value)) ports.push(f.value);
+      html += '<label>' + esc(f.label) + '<select id="' + id + '">' + ports.map(p => '<option value="' + esc(p) + '"' + (p === f.value ? ' selected' : '') + '>' +
+        (p === 'auto' ? 'auto (an FTDI or other USB serial adapter that is not the inverter\'s)' : esc(p)) + '</option>').join('') + '</select></label>';
     } else {
       const num = f.kind !== 'text';
       html += '<label>' + esc(f.label) + '<input id="' + id + '" type="' + (num ? 'number' : 'text') + '"' +
@@ -1867,7 +1888,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(b"", "text/plain", 302, {"Location": "/login"})
         elif path == "/api/state":
             if INVERTER_STATE_PATH.exists():
-                self._send(_read_bytes(INVERTER_STATE_PATH))
+                state = load_json(INVERTER_STATE_PATH, {}) or {}
+                latest = load_json(METER_PATH, {}) or {}  # the meter keeps reading while the inverter is quiet
+                if latest.get("car_meter_time", 0) >= (state.get("car_meter_time") or 0) and "car_meter_status" in latest:
+                    state.update(latest)
+                self._json(state)
             else:  # fresh boot, inverter not answered yet: last known battery numbers from the history
                 last = history.last_sample() or {}
                 self._json({"battery_soc": last.get("soc"), "battery_volts": last.get("batt_v"),
@@ -2148,6 +2173,8 @@ def main() -> None:
     recorder = history.Recorder()
     atexit.register(recorder.close)  # keep the partial 5-minute slot on SIGTERM
     forecast.start_background(load_config)  # hourly, in its own thread
+    car_meter = meter.MeterThread(load_config)  # the PZEM-016 on the car circuit, if config names one
+    car_meter.start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     last_print = 0.0
     waiting_said = False
@@ -2173,7 +2200,9 @@ def main() -> None:
                 inv = None
             if inv is None:
                 wanted = choice
-                port = find_port(protocol) if choice[0] == "auto" else choice[0]
+                meter_cfg = config.get("meter", {}) or {}
+                meter_port = str(meter_cfg.get("port") or "auto") if meter_cfg.get("type", "none") != "none" else "auto"
+                port = find_port(protocol, None if meter_port == "auto" else meter_port) if choice[0] == "auto" else choice[0]
                 if not port or not Path(port).exists():
                     if not waiting_said:
                         print("No /dev/ttyUSB* or /dev/hidraw* yet. Waiting for the Sungold USB cable.", flush=True)
@@ -2185,6 +2214,7 @@ def main() -> None:
                 else:
                     inv = Inverter(port, choice[1])
                 inv.open()
+                car_meter.inverter_port = port
                 opened = f"opened {port} ({protocol}{'' if protocol != 'srne' else f', address {choice[3]}, {choice[4]} baud'})"
                 print(opened, flush=True)
                 history.event("reader", "port", opened, {"port": port, "after_errors": errors})
@@ -2223,6 +2253,7 @@ def main() -> None:
             state["port"] = inv.port
             state["port_setting"] = choice[0]
             state["protocol"] = protocol
+            state.update(car_meter.snapshot())
             write_files(state)
             recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)
             if mqtt:
@@ -2235,9 +2266,10 @@ def main() -> None:
             if time.monotonic() - last_print >= 60:  # once a minute is plenty for the journal
                 last_print = time.monotonic()
                 pv2 = f"+{state['pv2_watts']:.0f}" if state.get("pv2_watts") is not None else ""
+                metered = f" car_outlet={state['car_meter_watts']:.0f}W" if state.get("car_meter_watts") is not None else ""
                 print(
                     f"mode={mode} pv={state['pv1_watts']:.0f}{pv2}W batt={state['battery_volts']:.1f}V "
-                    f"load={state['load_watts']:.0f}W grid_in={state['grid_import_watts']:.0f}W",
+                    f"load={state['load_watts']:.0f}W grid_in={state['grid_import_watts']:.0f}W{metered}",
                     flush=True,
                 )
         except Exception as exc:
@@ -2249,6 +2281,7 @@ def main() -> None:
             if inv:
                 inv.close()
                 inv = None
+                car_meter.inverter_port = None
         time.sleep(max(0.5, poll - (time.monotonic() - started)))
 
 

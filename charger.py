@@ -76,6 +76,7 @@ BONUS_LIMIT_RETRY_SECONDS = 600  # between attempts to change the car's limit af
 STEP_MIN_WATTS = 300
 STEP_PASS, STEP_FAIL = 0.5, 0.2  # share of the expected change seen: at least PASS = on the shed, at most FAIL = not
 STEP_FAILS_TO_DECIDE = 2  # failed checks in a row before the car is taken to be on another circuit
+METER_FRESH_SECONDS = 30  # a car-circuit meter reading older than this is ignored, like inverter data
 SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
 
 
@@ -115,6 +116,16 @@ class Plant:
     age_seconds: float
     note: str = ""
     battery_watts: float | None = None  # + charging the shed battery, - discharging it; None if the source cannot say
+    car_meter_watts: float | None = None  # a watt meter on the car circuit (meter.py); None without one
+    car_meter_age: float | None = None
+
+
+def metered(plant: Plant | None) -> float | None:
+    """The car circuit's measured draw, or None when there is no meter or its reading is stale.
+    With a meter the Pi knows what the car outlet draws instead of inferring it from the inverter's load."""
+    if plant is None or plant.car_meter_watts is None or plant.car_meter_age is None or plant.car_meter_age > METER_FRESH_SECONDS:
+        return None
+    return max(0.0, plant.car_meter_watts)
 
 
 @dataclass
@@ -241,6 +252,9 @@ class WattsFile:
             battery_watts = None
             if charge is not None:
                 battery_watts = charge - float(data.get("battery_discharge_amps") or 0) * volts
+            meter_watts, meter_age = _maybe_float(data.get("car_meter_watts")), None
+            if meter_watts is not None:
+                meter_age = time.time() - float(data.get("car_meter_time") or 0)
             return Plant(
                 pv_watts=max(0.0, float(data["pv_watts"])),
                 battery_soc=_maybe_float(data.get("battery_soc")),
@@ -253,6 +267,8 @@ class WattsFile:
                 age_seconds=age,
                 note=f"{path}",
                 battery_watts=battery_watts,
+                car_meter_watts=meter_watts,
+                car_meter_age=meter_age,
             )
         return None
 
@@ -640,8 +656,10 @@ def budget(
     if plant.load_watts is None:
         other = inverter["shed_other_load_watts"]
     else:
-        # The inverter's AC load includes the car, so take the car back out.
-        car = state.amps * watts_per_amp if state.charging else 0
+        # The inverter's AC load includes the car, so take the car back out: what the car-circuit
+        # meter measures when there is one, else the amps we asked for.
+        measured = metered(plant)
+        car = (measured if measured is not None else state.amps * watts_per_amp) if state.charging else 0
         other = max(0.0, plant.load_watts - car)
     pv_surplus = plant.pv_watts - inverter["idle_watts"] - other
     reason = f"pv {plant.pv_watts:.0f} - idle {inverter['idle_watts']:.0f} - other {other:.0f}"
@@ -806,6 +824,7 @@ class Controller:
         self.tag_since = time.time()  # when the current situation began, for "since HH:MM" on the dashboard
         self.started = time.time()
         self.load_log: deque[tuple[float, float]] = deque()  # (time, inverter load W), the last few minutes
+        self.meter_warned = 0.0  # last "check the clamp" event, so a disagreeing meter is said once an hour
         self.step: dict[str, Any] | None = None  # an amp-step check waiting for the car's next answer
         self.settings: dict[str, Any] = load_settings(config)
 
@@ -1002,12 +1021,17 @@ class Controller:
         return plant.pv_watts - inverter["idle_watts"] - other >= float(self.settings.get("start_watts", 650))
 
     def _car_sized_load(self) -> bool:
-        """Is the inverter carrying more than the shed alone would draw? Then the car may be charging."""
+        """Is the car outlet drawing (meter), or is the inverter carrying more than the shed alone
+        would draw (no meter)? Then the car may be charging."""
         plant = self.last_plant
+        tesla = self.config["tesla"]
+        car_sized = 4 * tesla["charge_voltage"] * tesla["phases"]
+        measured = metered(plant)
+        if measured is not None:
+            return measured >= car_sized
         if plant is None or plant.load_watts is None:
             return False
-        tesla = self.config["tesla"]
-        return plant.load_watts - self.config["inverter"]["shed_other_load_watts"] >= 4 * tesla["charge_voltage"] * tesla["phases"]
+        return plant.load_watts - self.config["inverter"]["shed_other_load_watts"] >= car_sized
 
     # Bonus tier. The shed battery comes first: once it is full and the sun is still up, spare
     # solar may take the car past its normal limit (to bonus_car_limit), with the battery only
@@ -1305,10 +1329,32 @@ class Controller:
         why = self._plug_mismatch(snap)
         if why:
             return why
-        if not other_car and self.state.steps_other:
-            return self.state.steps_other
         plant, state = self.last_plant, self.state
         car_watts = float(snap.get("actual_amps") or 0) * (volts or shed_volts) * float(tesla["phases"])
+        measured = metered(plant)
+        if measured is not None and snap.get("charging_state") == "Charging" and car_watts >= 500:
+            # A meter on the car circuit settles it: the car's draw is on the car outlet, or it is not.
+            outlet = measured
+            if other_car and state.charging and not state.other_circuit:
+                outlet -= state.amps * shed_volts * float(tesla["phases"])  # our own session is on that outlet
+            if outlet >= 0.5 * car_watts:
+                if not other_car and state.steps_other:
+                    state.steps_other, state.step_fails = "", 0  # the meter sees the car: the amp-step guess was wrong
+                return ""
+            why = f"it draws {car_watts:.0f} W but the car outlet meter shows {max(0.0, outlet):.0f} W"
+            if (not other_car and plant.load_watts is not None
+                    and plant.load_watts - self.config["inverter"]["shed_other_load_watts"] >= 0.8 * car_watts):
+                # The inverter carries that much too: a clamp that is open or on the wrong wire looks exactly like this.
+                why += f" (the shed load carries {plant.load_watts:.0f} W: check the clamp)"
+                if time.time() - self.meter_warned >= 3600:
+                    self.meter_warned = time.time()
+                    log(f"car outlet meter disagrees with the shed load: {why}")
+                    self.event("car", f"car outlet meter shows {max(0.0, outlet):.0f} W while the car draws {car_watts:.0f} W "
+                               f"and the shed load carries {plant.load_watts:.0f} W: check the CT clamp and the meter wiring",
+                               action="meter_check", meter=round(outlet), car_watts=round(car_watts))
+            return why
+        if not other_car and self.state.steps_other:
+            return self.state.steps_other
         if (snap.get("charging_state") == "Charging" and car_watts >= 500 and plant is not None
                 and plant.load_watts is not None and plant.age_seconds < 30):
             shed = plant.load_watts
@@ -1338,8 +1384,8 @@ class Controller:
         state, tesla = self.state, self.config["tesla"]
         expected = (amps - old_amps) * float(tesla["charge_voltage"]) * float(tesla["phases"])
         before = self._load_avg(now - 30, now)
-        if abs(expected) < STEP_MIN_WATTS or before is None or state.other_circuit or state.fast:
-            self.step = None
+        if abs(expected) < STEP_MIN_WATTS or before is None or state.other_circuit or state.fast or metered(self.last_plant) is not None:
+            self.step = None  # (a meter on the car circuit answers the question directly)
             return
         self.step = {"time": now, "before": before, "expected": expected, "amps": amps}
         state.last_car_refresh = now - 80  # ask the car in about 40 s (every 120 s while charging)
@@ -1607,6 +1653,7 @@ class Controller:
         data.update(
             pv=round(plant.pv_watts) if plant else None, soc=plant.battery_soc if plant else None,
             load=round(plant.load_watts) if plant and plant.load_watts is not None else None,
+            car_meter=None if metered(plant) is None else round(metered(plant)),
             car_soc=state.car_soc, car_limit=state.car_limit,
             battery_mode="bonus" if state.bonus else self.settings.get("battery_mode"),
         )
@@ -1652,8 +1699,11 @@ class Controller:
                 "amps": state.amps,
                 "charging": state.charging,
                 # Draw on the inverter-fed circuit only: a car on a house circuit is not shed load.
-                "car_watts": round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"])
+                # Measured by the car-circuit meter when there is one, else amps x volts.
+                "car_watts": (round(metered(plant)) if metered(plant) is not None
+                              else round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"]))
                 if state.charging and not state.other_circuit else 0,
+                "car_meter_watts": None if metered(plant) is None else round(metered(plant)),
                 "fast": state.fast,
                 "other_circuit": state.other_circuit,
                 "car_max_amps": state.car_max_amps,

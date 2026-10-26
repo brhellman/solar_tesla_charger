@@ -63,8 +63,8 @@ def controller(answers: dict, two: bool = True, **over) -> charger.Controller:
     charger.CONTROLLER_STATE_PATH.unlink(missing_ok=True)
     c = charger.Controller(cfg)
     c.settings = settings()
-    c.check_zero = lambda: None
     c.last_plant = plant(0, 900, soc=90)
+    c.reader.read = lambda: (c.last_plant, "")  # the grid rule re-reads the inverter between car queries
     for k, v in {"car_soc": 70, "car_limit": 70, "car_ready": False, "car_note": "complete, 70% of 70%", **over}.items():
         setattr(c.state, k, v)
     return c

@@ -101,6 +101,34 @@ EOF
 systemctl daemon-reload
 systemctl enable --now solar-net-watchdog.timer
 
+echo "--- dead-man stop (stops the car if the shed Pi falls silent mid-session)"
+if [ -f "$SRC/deadman.sh" ]; then
+  install -m 755 "$SRC/deadman.sh" /usr/local/lib/car-zero/deadman.sh
+  cat > /etc/systemd/system/solar-deadman.service <<EOF
+[Unit]
+Description=car Pi: stop the car when the shed Pi falls silent mid-session
+
+[Service]
+Type=oneshot
+User=${USER_NAME}
+ExecStart=/bin/bash /usr/local/lib/car-zero/deadman.sh
+EOF
+  cat > /etc/systemd/system/solar-deadman.timer <<'EOF'
+[Unit]
+Description=car Pi: dead-man check every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now solar-deadman.timer
+fi
+
 echo "--- fallback hotspot $HOTSPOT_SSID"
 HOTSPOT_PW=$(cat "$SRC/hotspot.txt" 2>/dev/null || true)
 if [ -n "$HOTSPOT_PW" ] && command -v nmcli >/dev/null; then

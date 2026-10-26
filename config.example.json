@@ -54,6 +54,10 @@
     "modbus_address": 1,
     "comment": "Optional watt meter on the car circuit: a PZEM-016 (RS485, 100 A CT clamp) on a USB RS485 adapter. type pzem016 turns it on; port auto takes the first FTDI/USB serial port that is not the inverter's. With a meter the Pi knows for certain whether the car draws from the shed, instead of guessing from the inverter's load. See meter.py."
   },
+  "notify": {
+    "ntfy_url": "",
+    "comment": "Optional push notifications through ntfy (https://ntfy.sh, free, or your own server): install the app, pick a hard-to-guess topic, and put https://ntfy.sh/<topic> here. The charger sends a hard stop, a car that left, a meter that disagrees with the inverter, an inverter that stops answering, and a dead-man stop from the car Pi. Settings > Notifications has a test button."
+  },
   "safety": {
     "loop_seconds": 10,
     "max_data_age_seconds": 30,

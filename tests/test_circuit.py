@@ -23,8 +23,9 @@ def controller(**over) -> charger.Controller:
     c.settings = settings()
     c.state = state(**{"car_soc": 16, "car_limit": 70, "car_ready": True, "car_note": "stopped, 16% of 70%", **over})
     c.tesla.backend = "ble"
-    c.check_zero = lambda: None
     c.tesla.wake = lambda: None
+    c.tesla.heartbeat = lambda: None
+    c.reader.read = lambda: (c.last_plant, "")  # the grid rule re-reads the inverter between car queries
     c.sent = []
     c.tesla.apply = lambda d: c.sent.append((d.action, d.amps)) or "ok"
     return c

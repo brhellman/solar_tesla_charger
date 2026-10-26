@@ -82,7 +82,9 @@ class Pzem016:
     def open(self) -> None:
         import serial
 
-        self.ser = serial.Serial(self.port, self.baud, timeout=0.1, write_timeout=1)
+        # exclusive: a second opener (the inverter reader on the wrong port) fails at once instead of
+        # both talking over the same wire.
+        self.ser = serial.Serial(self.port, self.baud, timeout=0.1, write_timeout=1, exclusive=True)
 
     def close(self) -> None:
         if self.ser is not None:
@@ -138,12 +140,14 @@ def _real(path: str) -> str:
 
 
 def find_meter_port(avoid: str | None = None) -> str | None:
-    """The RS485 adapter: an FTDI by-id name first, then any serial port that is not the inverter's."""
+    """Port auto: an FTDI adapter by its stable by-id name, never the inverter's port.
+
+    Only FTDI, on purpose: the inverter's own USB-B converter is a CH340, and the reader does not
+    always know its port yet (at boot, or while it reopens after a read error), so a CH340 or
+    CP210x RS485 adapter cannot be told from the inverter and must be named in Settings."""
     skip = _real(avoid) if avoid else None
-    ports = [p for p in list_ports() if p.startswith(("/dev/serial/by-id/", "/dev/ttyUSB", "/dev/ttyACM"))]
-    ports = [p for p in ports if _real(p) != skip]
-    ports.sort(key=lambda p: (0 if "FTDI" in p.upper() else 1, p))
-    return ports[0] if ports else None
+    ports = [p for p in list_ports() if p.startswith("/dev/serial/by-id/") and "FTDI" in p.upper() and _real(p) != skip]
+    return sorted(ports)[0] if ports else None
 
 
 class MeterThread(threading.Thread):
@@ -214,7 +218,8 @@ class MeterThread(threading.Thread):
                     port = find_meter_port(self.inverter_port) if choice[1] == "auto" else choice[1]
                     if not port or not Path(port).exists():
                         self.status, self.port = "waiting for the RS485 adapter", None
-                        self._say("no RS485 USB adapter found yet (the inverter's port is not used)")
+                        self._say("no FTDI RS485 adapter found yet (port auto takes only an FTDI by-id port; "
+                                  "name any other adapter in Settings)")
                         self._publish(None)
                         time.sleep(5)
                         continue

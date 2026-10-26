@@ -1,0 +1,180 @@
+"""Checks for the passive-first behaviour: a full battery that hides the sun, the grid rule between the
+steps of a slow car query, the car Pi link told apart from the car, the dead-man heartbeat, and a meter
+that spares the car a poll.
+
+Run from the app folder:  python3 tests/test_passive.py
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from collections import deque
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_bonus import CONFIG, NOON, charger, plant, settings, state  # noqa: E402
+from test_circuit import controller, snap  # noqa: E402
+
+
+def test_full_battery_starts_a_trial_without_the_bonus() -> None:
+    """Battery full, panels throttled to the shed's own draw, bonus off: the forecast says the sun is up,
+    so the car is tried at the minimum amps instead of waiting for a surplus that cannot show."""
+    real = charger.forecast.expected_watts
+    charger.forecast.expected_watts = lambda now=None: 900.0
+    try:
+        cfg = settings(battery_mode="sun_only", bonus_enabled=False)
+        st = state(car_soc=60, car_ready=True, car_note="stopped, 60% of 70%")
+        d = charger.decide(plant(0, 0, soc=100), st, CONFIG, cfg, deque(), NOON)
+        assert d.action == "start" and d.amps == cfg["min_amps"] and "full battery hides the sun" in d.reason, d
+        # sun_only now goes by the forecast too: the battery may steady the car although PV reads low.
+        _, assist, ok, why = charger.budget(plant(0, 0, soc=100), st, CONFIG, cfg, NOON)
+        assert ok and assist == cfg["battery_assist_watts"], why
+        # Not full: the old rule, no trial start on an invisible surplus.
+        d = charger.decide(plant(0, 0, soc=90), st, CONFIG, cfg, deque(), NOON)
+        assert d.action == "hold" and d.tag == "low", d
+        # Full but the sun is really down (no forecast, no PV): nothing.
+        charger.forecast.expected_watts = lambda now=None: 0.0
+        d = charger.decide(plant(0, 0, soc=100), st, CONFIG, cfg, deque(), NOON)
+        assert d.action == "hold" and d.tag == "low", d
+    finally:
+        charger.forecast.expected_watts = real
+    print("test_full_battery_starts_a_trial_without_the_bonus: ok")
+
+
+def test_hard_stop_goes_out_in_the_middle_of_a_wake() -> None:
+    """The grid comes in while the car is being woken: the stop is sent from the checkpoint between the
+    wake's polls, the query is abandoned and the loop ends there."""
+    c = controller(charging=True, amps=8, car_note="charging, 40% of 70%")
+    c.last_plant = plant(8, 0, soc=60)
+    asked = []
+    c.tesla.wake = lambda: c.tesla.checkpoint()  # what _ble_wake does between its polls
+    c.tesla.snapshot = lambda: asked.append(1) or snap(amps=8, volts=118, pilot=12)
+    charger.CHECK_CAR_PATH.write_text("")  # Check car: always a wake
+    grid = plant(8, 0, soc=60)
+    grid.grid_active, grid.inverter_mode = True, "L"
+    c.reader.read = lambda: (grid, "")
+    stopped = c.refresh_car(NOON)
+    assert stopped and c.sent == [("stop", 0)] and not asked and not c.state.charging, (c.sent, asked)
+    # A limit command that wakes the car meets the same rule and is simply not sent.
+    c2 = controller(charging=True, amps=8, car_note="charging, 40% of 70%")
+    c2.reader.read = lambda: (grid, "")
+    c2.tesla.apply = lambda d: c2.sent.append((d.action, d.amps)) or (c2.tesla.checkpoint() if d.action == "limit" else "ok")
+    result = c2.command(charger.Decision("limit", 5, 0, "test", "bonus", limit=80), NOON)
+    assert "safety stop" in result and c2.sent[-1] == ("stop", 0) and not c2.state.charging, (result, c2.sent)
+    print("test_hard_stop_goes_out_in_the_middle_of_a_wake: ok")
+
+
+def test_car_pi_offline_is_told_from_a_silent_car() -> None:
+    """ssh exit 255 means the car Pi is unreachable: no 'car away', the note says the link is down, and
+    the next answer from the car Pi clears it. There is no separate link test any more."""
+    cfg = {**CONFIG, "tesla": {**CONFIG["tesla"], "vin": "5YJ3E1EA7KF000000"},
+           "tesla_api": {**CONFIG["tesla_api"], "backend": "ble", "ble": {"ssh_host": "pi@car", "key_file": "/k.pem"}}}
+    t = charger.Tesla(cfg)
+    real = subprocess.run
+
+    def fake_run(argv, **kw):
+        assert argv[0] == "ssh" and "DEADMAN" not in argv[-1] or t.armed is not None
+        return subprocess.CompletedProcess(argv, 255, "", "ssh: connect to host car port 22: No route to host\n")
+
+    subprocess.run = fake_run
+    try:
+        try:
+            t.snapshot()
+            raise AssertionError("expected CarPiOffline")
+        except charger.CarPiOffline as exc:
+            assert "No route to host" in str(exc)
+        # A dead-man note on stderr is taken off the error text and kept for the controller.
+        subprocess.run = lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 1, "", "DEADMAN: 2026-10-26T12:10 stopped the car after 15 min of silence from the shed\nError: Couldn't verify success\n")
+        t.armed = True
+        try:
+            t.snapshot()
+        except RuntimeError as exc:
+            assert "DEADMAN" not in str(exc) and "verify success" in str(exc), exc
+        assert t.deadman_fired.startswith("2026-10-26T12:10 stopped the car"), t.deadman_fired
+    finally:
+        subprocess.run = real
+    # In the controller: offline note, then back.
+    c = controller()
+    c.tesla.snapshot = lambda: (_ for _ in ()).throw(charger.CarPiOffline("No route to host"))
+    c.refresh_car(NOON)
+    assert c.state.car_note.startswith("zero offline") and not c.state.car_note.startswith("away"), c.state.car_note
+    c.tesla.snapshot = lambda: snap("Stopped", 0, 118, 12)
+    c.state.last_car_refresh = 0
+    c.refresh_car(NOON + 60)
+    assert c.state.car_note.startswith("stopped"), c.state.car_note
+    print("test_car_pi_offline_is_told_from_a_silent_car: ok")
+
+
+def test_heartbeat_arms_only_while_a_session_runs() -> None:
+    c = controller(charging=False, amps=0)
+    c.config = {**c.config, "tesla_api": {**c.config["tesla_api"], "backend": "ble", "ble": {"ssh_host": "pi@car", "key_file": "/k.pem"}}}
+    beats = []
+    c.tesla.heartbeat = lambda: beats.append(c.tesla.armed)
+    c._heartbeat(NOON)
+    assert beats == [False]  # first word to the car Pi: disarmed
+    c._heartbeat(NOON + 10)
+    assert beats == [False]  # nothing to say while idle
+    c.state.charging, c.state.amps = True, 7
+    c._heartbeat(NOON + 20)
+    assert beats == [False, True]  # armed as the session starts
+    c.tesla.last_run = NOON + 20
+    c._heartbeat(NOON + 200)
+    assert beats == [False, True]  # a command went to the car Pi 3 min ago: that counted
+    c._heartbeat(NOON + 20 + charger.HEARTBEAT_SECONDS)
+    assert beats == [False, True, True]  # quiet for 5 min: a plain heartbeat
+    c.state.other_circuit = "236 V"
+    c._heartbeat(NOON + 400)
+    assert beats == [False, True, True, False]  # not a session of ours any more
+    # The car Pi fired while we were away: the session is over and it is on record.
+    c.state.charging, c.state.other_circuit = True, ""
+    c.tesla.deadman_fired = "2026-10-26T12:10 stopped the car after 15 min of silence from the shed"
+    c._heartbeat(NOON + 500)
+    assert not c.state.charging and not c.tesla.deadman_fired
+    print("test_heartbeat_arms_only_while_a_session_runs: ok")
+
+
+def test_meter_notices_a_stop_without_polling() -> None:
+    """A fresh meter reading of nothing during a session triggers one question to the car; otherwise a
+    charging car is asked every 5 minutes, not every 2."""
+    c = controller(charging=True, amps=7, car_note="charging, 40% of 70%")
+    p = plant(7, 0, soc=80)
+    p.car_meter_watts, p.car_meter_age = 0.0, 2.0
+    c.last_plant = p
+    c.state.last_car_refresh = NOON
+    asked = []
+    c.tesla.snapshot = lambda: asked.append(1) or snap("Complete", 0, 118, 12)
+    c.refresh_car(NOON + 30)
+    assert not asked  # 30 s of nothing: the car may still be ramping
+    c.refresh_car(NOON + 100)
+    assert asked == [1] and not c.state.charging, (asked, c.state)
+    c2 = controller(charging=True, amps=7, car_note="charging, 40% of 70%")
+    c2.last_plant = plant(7, 0, soc=80)
+    c2.state.last_car_refresh = NOON
+    c2.tesla.snapshot = lambda: asked.append(2) or snap(amps=7, volts=118, pilot=12)
+    c2.refresh_car(NOON + 200)
+    assert asked == [1]
+    c2.refresh_car(NOON + charger.CHARGING_REFRESH_SECONDS)
+    assert asked == [1, 2]
+    print("test_meter_notices_a_stop_without_polling: ok")
+
+
+def test_watts_per_amp_follows_the_cars_volts() -> None:
+    st = state(car_volts=0.0)
+    assert charger.watts_per_amp(st, CONFIG) == CONFIG["tesla"]["charge_voltage"] * CONFIG["tesla"]["phases"]
+    st.car_volts = 112.0
+    assert charger.watts_per_amp(st, CONFIG) == 112.0 * CONFIG["tesla"]["phases"]
+    st.car_volts = 236.0  # not the shed's circuit: the configured volts stand
+    assert charger.watts_per_amp(st, CONFIG) == CONFIG["tesla"]["charge_voltage"] * CONFIG["tesla"]["phases"]
+    print("test_watts_per_amp_follows_the_cars_volts: ok")
+
+
+if __name__ == "__main__":
+    test_full_battery_starts_a_trial_without_the_bonus()
+    test_hard_stop_goes_out_in_the_middle_of_a_wake()
+    test_car_pi_offline_is_told_from_a_silent_car()
+    test_heartbeat_arms_only_while_a_session_runs()
+    test_meter_notices_a_stop_without_polling()
+    test_watts_per_amp_follows_the_cars_volts()
+    print("all passive tests passed")

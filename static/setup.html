@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0c2340">
+<title>Shed Solar setup</title>
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 16px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; color: #e8eef8;
+    background: radial-gradient(700px 400px at 0% 0%, rgba(30, 77, 140, 0.5), transparent 60%), #0c2340; line-height: 1.5; }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 1.3rem; font-weight: 600; margin: 0.4rem 0 0.6rem; } h1 span { color: #f0d78c; }
+  h2 { font-size: 0.8rem; color: #f0d78c; letter-spacing: 0.06em; text-transform: uppercase; margin: 1.4rem 0 0.4rem; }
+  p { margin: 0.5rem 0; } ol { padding-left: 1.3rem; margin: 0.3rem 0; } li { margin: 0.45rem 0; }
+  a { color: #f0d78c; } code { color: #f0d78c; }
+  .btn { display: inline-block; text-decoration: none; border-radius: 999px; padding: 0.65rem 1.2rem; font-weight: 600;
+    background: #d4a017; color: #1a1404; margin: 0.3rem 0.5rem 0.3rem 0; }
+  .btn.ghost { background: transparent; color: #f0d78c; border: 1px solid rgba(212,160,23,0.5); }
+  .muted { color: #93a4c3; font-size: 0.85rem; }
+</style>
+<main>
+  <h1>Shed <span>solar</span>: trust the Pi's certificate</h1>
+  <p>The dashboard is served over https with a certificate the Pi made itself. Until a device trusts it,
+  the browser shows a warning you can click through, and Safari, Bitwarden and the other password managers
+  refuse to fill the password. Trust it once per phone or computer and both go away.</p>
+  <p><a class="btn" href="https://<!--HOST-->:<!--PORT-->/">https://<!--HOST-->:<!--PORT--></a>
+     <a class="btn ghost" href="/ca.crt">Download the certificate</a></p>
+  <h2>iPhone or iPad, once</h2>
+  <ol>
+    <li>Tap <b>Download the certificate</b> above and <b>Allow</b> the configuration profile.</li>
+    <li>Open <b>Settings</b>. Tap <b>Profile Downloaded</b> at the top (or General &rarr; VPN &amp; Device Management), then <b>Install</b>.</li>
+    <li>Settings &rarr; <b>General</b> &rarr; <b>About</b> &rarr; scroll to the bottom &rarr; <b>Certificate Trust Settings</b> &rarr; turn on <b>Shed solar CA</b>.</li>
+    <li>Open the secure address above, log in, and add it to your Home Screen from there (Share &rarr; Add to Home Screen). Remove the old icon.</li>
+  </ol>
+  <h2>Mac</h2>
+  <p>Download the certificate, open it (it lands in Keychain Access), double-click it there and set Trust &rarr; <b>Always Trust</b>.</p>
+  <h2>Android</h2>
+  <p>Download it, then Settings &rarr; Security &rarr; Encryption &amp; credentials &rarr; Install a certificate &rarr; <b>CA certificate</b>.</p>
+  <h2>Windows and Linux browsers</h2>
+  <p>Chrome and Edge: <code>chrome://settings/certificates</code> &rarr; Authorities &rarr; Import. Firefox: Settings &rarr; Privacy &amp; Security &rarr; Certificates &rarr; View &rarr; Authorities &rarr; Import.</p>
+  <p class="muted">The certificate covers only this Pi (<!--HOST--> and its addresses, including the fallback hotspot) and is signed by a
+  certificate authority that exists only on this Pi. The old http address simply forwards here.</p>
+</main>

@@ -111,6 +111,9 @@ ENDED_LABELS = {
 }
 
 
+_schema_ready: set[str] = set()  # database files whose tables and columns this process has checked
+
+
 def _connect(readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
@@ -118,12 +121,14 @@ def _connect(readonly: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(DB_PATH, timeout=5)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(SCHEMA)
-        have = {r[1] for r in conn.execute("PRAGMA table_info(samples)")}
-        for name, kind in ADDED_COLUMNS:
-            if name not in have:
-                conn.execute(f"ALTER TABLE samples ADD COLUMN {name} {kind}")
-        conn.commit()
+        if str(DB_PATH) not in _schema_ready:  # once per process, not on every event
+            conn.executescript(SCHEMA)
+            have = {r[1] for r in conn.execute("PRAGMA table_info(samples)")}
+            for name, kind in ADDED_COLUMNS:
+                if name not in have:
+                    conn.execute(f"ALTER TABLE samples ADD COLUMN {name} {kind}")
+            conn.commit()
+            _schema_ready.add(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     return conn
 

@@ -17,7 +17,9 @@ import re
 import secrets
 import socket
 import tempfile
+import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -286,12 +288,51 @@ def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str,
     return clean
 
 
+SETTINGS_PROBLEM = ""  # why settings.json is not in force right now ('' = it is); shown in Settings and logged once
+
+
 def load_settings(config: dict[str, Any]) -> dict[str, Any]:
+    """settings.json over the defaults. A file that no longer validates (say, the circuit amps in config
+    were lowered below min_amps) falls back to the defaults, and says so instead of doing it quietly."""
+    global SETTINGS_PROBLEM
     saved = load_json(SETTINGS_PATH, {}) or {}
     try:
-        return validate_settings(saved, config)
-    except ValueError:
+        clean = validate_settings(saved, config)
+        SETTINGS_PROBLEM = ""
+        return clean
+    except ValueError as exc:
+        SETTINGS_PROBLEM = f"settings.json is not usable ({exc}); running on the defaults until Settings are saved again"
         return validate_settings({}, config)
+
+
+# ---------------------------------------------------------------- notifications (ntfy)
+# One POST to an ntfy topic URL (https://ntfy.sh/<topic> or your own server). Off until the URL is set.
+
+_notified: dict[str, float] = {}
+
+
+def notify(config: dict[str, Any], title: str, message: str, key: str = "", min_gap: float = 600) -> bool:
+    """Send a push notification in the background; never blocks or raises. The same key is sent at most
+    once per min_gap seconds, so a flapping condition does not flood the phone. Returns whether it was queued."""
+    url = str((config.get("notify") or {}).get("ntfy_url") or "").strip()
+    if not url:
+        return False
+    key = key or title
+    now = time.time()
+    if now - _notified.get(key, 0.0) < min_gap:
+        return False
+    _notified[key] = now
+    headers = {"Title": title.encode("ascii", "replace").decode(), "User-Agent": "solar_tesla_charger"}
+
+    def send() -> None:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=message.encode("utf-8"), headers=headers, method="POST"), timeout=10):
+                pass
+        except Exception as exc:  # no internet, bad URL: the dashboard and journal still have the event
+            print(f"notification not sent ({exc})", flush=True)
+
+    threading.Thread(target=send, daemon=True, name="notify").start()
+    return True
 
 
 def tail_lines(path: Path, count: int) -> list[str]:
@@ -403,6 +444,8 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Solar array", ("array", "pv2", "azimuth"), "number", "PV2: direction (degrees, 180 = south)", {"min": 0, "max": 360}),
     ("Solar array", ("inverter", "pv2_query"), "text", "PI30 only: inverter command for PV2 (QPIGS2; blank if it has one input)",
      {"pattern": r"[A-Z0-9]{0,10}", "upper": True}),
+    ("Notifications", ("notify", "ntfy_url"), "text", "ntfy topic URL, e.g. https://ntfy.sh/your-secret-topic (blank = off)",
+     {"pattern": r"(https?://[A-Za-z0-9.-]+(:\d+)?/[\w.~-]+)?", "default": ""}),
     ("Safety limits", ("batteries", "hard_stop_volts"), "number",
      "Hard stop battery volts (keep above the inverter's back-to-grid volts)", {"min": 44, "max": 54}),
     ("Safety limits", ("batteries", "hard_floor_soc"), "int", "Hard floor SOC (%)", {"min": 5, "max": 60}),

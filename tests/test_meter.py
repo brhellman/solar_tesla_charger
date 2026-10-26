@@ -89,15 +89,19 @@ def test_frames() -> None:
 
 
 def test_find_meter_port_prefers_ftdi_and_skips_the_inverter(monkey: bool = True) -> None:
-    ports = ["/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0", "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A10K-if00-port0",
-             "/dev/ttyUSB0", "/dev/ttyUSB1"]
+    """Port auto takes an FTDI by-id port only. The reader does not always know the inverter's port
+    (boot, reopen after an error), and the inverter's own converter is a CH340, so a plain ttyUSB or a
+    CH340 by-id name is never taken on its own: it could be the inverter."""
+    ftdi = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A10K-if00-port0"
+    ch340 = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
     saved = meter.list_ports
-    meter.list_ports = lambda: ports
     try:
-        assert meter.find_meter_port().endswith("FTDI_FT232R_USB_UART_A10K-if00-port0")
-        assert meter.find_meter_port(ports[1]).endswith("1a86_USB_Serial-if00-port0")  # the FTDI one is the inverter's: take the other
-        meter.list_ports = lambda: ["/dev/ttyUSB0"]
-        assert meter.find_meter_port("/dev/ttyUSB0") is None  # only the inverter's port: wait for the adapter
+        meter.list_ports = lambda: [ch340, ftdi, "/dev/ttyUSB0", "/dev/ttyUSB1"]
+        assert meter.find_meter_port() == ftdi
+        assert meter.find_meter_port(ftdi) is None  # the FTDI one is the inverter's: wait, never guess the CH340
+        meter.list_ports = lambda: [ch340, "/dev/ttyUSB0"]  # the adapter is unplugged, the inverter port is unknown
+        assert meter.find_meter_port(None) is None
+        assert meter.find_meter_port("/dev/ttyUSB0") is None
     finally:
         meter.list_ports = saved
     print("test_find_meter_port_prefers_ftdi_and_skips_the_inverter: ok")
@@ -120,12 +124,18 @@ def test_meter_tells_the_shed_car_from_a_heater() -> None:
     c.last_plant = _plant(OTHER + HEATER, 0.0)  # heater on, car outlet idle
     c.tesla.snapshot = lambda: snap(7)  # car says it charges 7 A at 120 V, 12 A plug
     c.refresh_car(NOON)
-    assert c.state.other_circuit and "meter shows 0 W" in c.state.other_circuit, c.state.other_circuit
-    assert not c.state.charging
-    # The heater carries car-sized watts too, so the clamp may be open: said once, as an event.
-    assert "check the clamp" in c.state.other_circuit
+    # The shed load carries car-sized watts while the meter sees none: that is an open or misplaced CT clamp,
+    # not a house circuit. Said once, as an event, and the shed load decides as if there were no meter: the
+    # load fits the car, so it is adopted and stays under the grid rule.
+    assert not c.state.other_circuit and c.state.charging and c.state.amps == 7, c.state
     evs = [e for e in history.events(1, 20) if "check the CT clamp" in e["detail"]]
     assert len(evs) == 1, evs
+    # Without a car-sized shed load the meter's word stands: the car is on another circuit.
+    c1 = controller(charging=False, amps=0)
+    c1.last_plant = _plant(OTHER + 200, 0.0)
+    c1.tesla.snapshot = lambda: snap(7)
+    c1.refresh_car(NOON)
+    assert c1.state.other_circuit and "meter shows 0 W" in c1.state.other_circuit and not c1.state.charging, c1.state.other_circuit
     # Now the car outlet draws it: on the shed, adopted and managed.
     c2 = controller(charging=False, amps=0)
     c2.last_plant = _plant(OTHER + HEATER + 7 * WPA, 7 * WPA - 20)

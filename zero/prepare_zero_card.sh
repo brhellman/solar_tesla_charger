@@ -27,7 +27,7 @@ if [ -z "$WIFI_SSID" ] || [ ${#WIFI_PSK} -lt 8 ]; then
   echo "give the Wi-Fi name and its password (8+ characters)"
   exit 1
 fi
-for f in zero/tesla-control zero/private.pem zero/public.pem zero/ble_ssh_key.pub net_watchdog.sh auto_updates.sh zero/firstboot.sh; do
+for f in zero/tesla-control zero/private.pem zero/public.pem zero/ble_ssh_key.pub net_watchdog.sh auto_updates.sh zero/firstboot.sh zero/deadman.sh; do
   [ -f "$f" ] || { echo "missing $f"; exit 1; }
 done
 
@@ -35,7 +35,7 @@ DEST=$BOOT/car-zero
 mkdir -p "$DEST"
 [ -f "$DEST/hotspot.txt" ] || python3 -c 'import sys; sys.path.insert(0, "."); from common import new_password; print(new_password())' > "$DEST/hotspot.txt"
 HOTSPOT_PW=$(cat "$DEST/hotspot.txt")
-cp zero/tesla-control zero/private.pem zero/public.pem net_watchdog.sh auto_updates.sh zero/firstboot.sh "$DEST/"
+cp zero/tesla-control zero/private.pem zero/public.pem net_watchdog.sh auto_updates.sh zero/firstboot.sh zero/deadman.sh "$DEST/"
 printf 'SOLAR_USER=%s\nHOTSPOT_SSID=%s\n' "$USER_NAME" "$HOST" > "$DEST/firstboot.conf"
 
 # Keys allowed to SSH in: the shed Pi, and this computer.

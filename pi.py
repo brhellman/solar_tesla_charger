@@ -268,6 +268,41 @@ BLE_ACTIONS = {
     "pair": (["add-key-request", "{public}", "owner", "cloud_key"], False, 90),
     "test": (["ping"], True, 60),
 }
+DEADMAN_SCRIPT = HERE / "zero" / "deadman.sh"  # the car Pi's dead-man stop, installed over ssh by install_deadman()
+
+
+def install_deadman(config: dict[str, Any], timeout: float = 60) -> str:
+    """Put zero/deadman.sh and its minute timer on the car Pi (sudo there, as the card's user-data allows).
+    Safe to run again: it replaces the script and the units. The shed charger keeps the timer armed on its own."""
+    ble = config["tesla_api"].get("ble", {})
+    host = ble.get("ssh_host", "")
+    if not host:
+        raise ValueError("no car Pi SSH host set under Car connection")
+    user = host.rpartition("@")[0]
+    if not user:
+        raise ValueError("the car Pi SSH host needs the form user@host, so the timer can run as that user")
+    script = DEADMAN_SCRIPT.read_text(encoding="utf-8")
+    remote = (
+        "set -e; sudo -n true 2>/dev/null || { echo 'the car Pi user has no passwordless sudo; run the install by hand, see BLUETOOTH.md'; exit 3; }; "
+        "sudo -n mkdir -p /usr/local/lib/car-zero; "
+        f"printf '%s' {shlex.quote(script)} | sudo -n tee /usr/local/lib/car-zero/deadman.sh >/dev/null; "
+        "sudo -n chmod 755 /usr/local/lib/car-zero/deadman.sh; "
+        "printf '[Unit]\nDescription=car Pi: stop the car when the shed Pi falls silent mid-session\n\n[Service]\nType=oneshot\n"
+        f"User={shlex.quote(user)}\nExecStart=/bin/bash /usr/local/lib/car-zero/deadman.sh\n' | sudo -n tee /etc/systemd/system/solar-deadman.service >/dev/null; "
+        "printf '[Unit]\nDescription=car Pi: dead-man check every minute\n\n[Timer]\nOnBootSec=2min\nOnUnitActiveSec=1min\nAccuracySec=10s\n\n"
+        "[Install]\nWantedBy=timers.target\n' | sudo -n tee /etc/systemd/system/solar-deadman.timer >/dev/null; "
+        "sudo -n systemctl daemon-reload; sudo -n systemctl enable --now solar-deadman.timer >/dev/null 2>&1; "
+        "systemctl is-active solar-deadman.timer"
+    )
+    try:
+        proc = subprocess.run(["ssh", *ssh_options(), ssh_target(host), remote], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"no answer from {host} within {timeout} s. Is the car Pi powered and on Wi-Fi?") from None
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0 or not out.endswith("active"):
+        raise ValueError(out[-400:] or "install failed")
+    return ("dead-man stop installed on the car Pi: if the shed Pi stops talking to it for 15 minutes during a charging "
+            "session, the car Pi stops the car itself")
 
 
 def zero_link(config: dict[str, Any], timeout: float = 20) -> str:
@@ -288,6 +323,10 @@ def zero_link(config: dict[str, Any], timeout: float = 20) -> str:
         "  else echo 'bluetooth: adapter found'; fi; "
         "else echo 'bluetooth: NO ADAPTER'; fi; "
         "systemctl is-active -q bluetooth 2>/dev/null && echo 'bluetoothd: RUNNING (should be off)' || echo 'bluetoothd: off, good'; "
+        "if systemctl is-active -q solar-deadman.timer 2>/dev/null; then "
+        "  if [ -f ~/.solar/armed ]; then echo \"dead-man stop: installed, ARMED (last heartbeat $(( ($(date +%s) - $(stat -c %Y ~/.solar/armed)) / 60 )) min ago)\"; "
+        "  else echo 'dead-man stop: installed, idle'; fi; "
+        "else echo 'dead-man stop: NOT INSTALLED (Settings > Pair a car > Install dead-man stop)'; fi; "
         # Same firmware flags as the Pi tab: bit 0 under-voltage now, bit 16 since boot.
         "t=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2); "
         "[ -n \"$t\" ] || t=$(cat /sys/devices/platform/soc/soc:firmware/get_throttled 2>/dev/null); "
@@ -312,6 +351,8 @@ def ble_action(config: dict[str, Any], what: str, car: str = "1") -> str:
     car: "1" or "2", which car's VIN (two cars share the outlet, each needs the key paired)."""
     if what == "link":
         return zero_link(config)
+    if what == "deadman":
+        return install_deadman(config)
     if what not in BLE_ACTIONS:
         raise ValueError("unknown Bluetooth action")
     args, needs_key, timeout = BLE_ACTIONS[what]

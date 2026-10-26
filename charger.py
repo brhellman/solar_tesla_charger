@@ -53,6 +53,7 @@ from common import (
     load_config,
     load_json,
     load_settings,
+    notify,
     sd_notify,
     ssh_options,
     ssh_target,
@@ -80,6 +81,10 @@ STEP_PASS, STEP_FAIL = 0.5, 0.2  # share of the expected change seen: at least P
 STEP_FAILS_TO_DECIDE = 2  # failed checks in a row before the car is taken to be on another circuit
 METER_FRESH_SECONDS = 30  # a car-circuit meter reading older than this is ignored, like inverter data
 SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
+FULL_BATTERY_SOC = 99  # from here up the inverter throttles the panels: spare solar is invisible until the car draws it
+CHARGING_REFRESH_SECONDS = 300  # ask a charging car what it is doing this often (a car-circuit meter notices a stop sooner)
+METER_LOW_WATTS = 100  # the car outlet below this while we think the car charges: ask the car, it may have stopped
+HEARTBEAT_SECONDS = 300  # while a session of ours runs, the car Pi hears from us at least this often (zero/deadman.sh)
 
 
 def log(message: str) -> None:
@@ -177,6 +182,8 @@ class ControllerState:
     limit_tries: int = 0  # failed limit changes today
     last_amp_down: float = 0.0  # when amps last went down (a bonus probe waits a while after that)
     last_wake: float = 0.0  # when we last woke the car just to ask it what it is doing
+    last_heartbeat: float = 0.0  # when the car Pi last heard from us outside a car command (dead-man stop)
+    meter_low_since: float = 0.0  # the car outlet has read (nearly) nothing since then while we think the car charges
     # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
     # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
     other_circuit: str = ""
@@ -219,6 +226,17 @@ class ControllerState:
         for k in PER_CAR:
             setattr(self, k, saved.get(k, getattr(blank, k)))
         self.car_vin = vin
+
+
+def watts_per_amp(state: ControllerState, config: dict[str, Any]) -> float:
+    """Watts one amp of car charging takes: the volts the car last reported on the shed outlet (they sag
+    under load, 120 V nominal reads 110-115 V while charging), else the configured circuit voltage."""
+    tesla = config["tesla"]
+    shed = float(tesla["charge_voltage"])
+    volts = float(state.car_volts or 0)
+    if state.other_circuit or not (volts > 50 and abs(volts - shed) <= 0.25 * shed):
+        volts = shed
+    return volts * float(tesla["phases"])
 
 
 # ---------------------------------------------------------------- sources
@@ -380,6 +398,14 @@ class PlantReader:
 # ---------------------------------------------------------------- the car
 
 
+class CarPiOffline(RuntimeError):
+    """ssh to the car Pi failed (exit 255): the link is down; the car itself was never asked."""
+
+
+class StopSent(Exception):
+    """Raised inside a slow car query when the grid rule sent a stop meanwhile: the query is abandoned."""
+
+
 class Tesla:
     def __init__(self, config: dict[str, Any], vin: str = "") -> None:
         self.api = config["tesla_api"]
@@ -387,6 +413,10 @@ class Tesla:
         self.vin = vin or config["tesla"]["vin"]
         self._vehicle_id: int | None = None
         self._last_start_wake = 0.0
+        self.checkpoint: Callable[[], None] | None = None  # run between the steps of a wake (the grid rule)
+        self.armed: bool | None = None  # ble over a car Pi: keep its dead-man stop armed (True), disarmed (False), untouched
+        self.last_run = 0.0  # when the car Pi last ran something for us
+        self.deadman_fired = ""  # the car Pi's note that its dead-man timer stopped the car, until the controller reads it
 
     @property
     def live(self) -> bool:
@@ -487,8 +517,45 @@ class Tesla:
         argv = [ble.get("command", "tesla-control"), "-ble", "-vin", self.vin, "-key-file", ble["key_file"],
                 "-command-timeout", f"{BLE_COMMAND_TIMEOUT}s", *args]
         if ble.get("ssh_host"):
-            argv = ["ssh", *ssh_options(), ssh_target(ble["ssh_host"]), shlex.join(argv)]
+            remote = shlex.join(argv) if args else "true"  # no args: just the dead-man heartbeat below
+            if self.armed is not None:
+                remote = self._deadman_prefix(ble) + remote
+            argv = ["ssh", *ssh_options(), ssh_target(ble["ssh_host"]), remote]
         return argv
+
+    def _deadman_prefix(self, ble: dict[str, Any]) -> str:
+        """Shell that runs on the car Pi right before tesla-control: arm or disarm its dead-man stop
+        (zero/deadman.sh) and hand back a note if it fired. Armed = ~/.solar/armed holds the VIN and key the
+        stop needs; the timer there stops the car when that file goes stale, i.e. when this Pi fell silent
+        mid-session. Riding along with every command costs no extra round trip."""
+        if self.armed:
+            arm = ("mkdir -p ~/.solar && printf 'vin=%s\\nkey=%s\\ncmd=%s\\n' "
+                   + shlex.join([self.vin, str(ble["key_file"]), str(ble.get("command", "tesla-control"))])
+                   + " > ~/.solar/armed.tmp && mv -f ~/.solar/armed.tmp ~/.solar/armed; ")
+        else:
+            arm = "rm -f ~/.solar/armed; "
+        return arm + 'if [ -f ~/.solar/fired ]; then echo "DEADMAN: $(cat ~/.solar/fired)" >&2; rm -f ~/.solar/fired; fi; '
+
+    def _run(self, *args: str, timeout: float = BLE_TIMEOUT) -> tuple[int, str, str]:
+        """tesla-control (over ssh when a car Pi is set): exit code, stdout, stderr. A failed ssh is told
+        apart from a failed car command, and a dead-man note from the car Pi is taken off stderr."""
+        proc = subprocess.run(self._ble_argv(*args), capture_output=True, text=True, timeout=timeout)
+        self.last_run = time.time()
+        kept = []
+        for line in (proc.stderr or "").splitlines():
+            if line.startswith("DEADMAN: "):
+                self.deadman_fired = line[9:].strip()
+            else:
+                kept.append(line)
+        stderr = "\n".join(kept)
+        if proc.returncode == 255 and self.api.get("ble", {}).get("ssh_host"):
+            raise CarPiOffline((stderr.strip().splitlines() or ["ssh failed"])[-1][:120])
+        return proc.returncode, proc.stdout, stderr
+
+    def heartbeat(self) -> None:
+        """Tell the car Pi we are alive, and whether a session of ours runs, without touching the car."""
+        if self.backend == "ble" and self.api.get("ble", {}).get("ssh_host"):
+            self._run(timeout=20)
 
     def wake(self) -> None:
         """Wake the car so a state query answers. Bluetooth only; the cloud backends read cached state."""
@@ -497,16 +564,18 @@ class Tesla:
 
     def _ble_wake(self) -> None:
         """Wake the car and wait until it answers a state query (it takes 10-30 s after the wake)."""
-        proc = subprocess.run(self._ble_argv("wake"), capture_output=True, text=True, timeout=BLE_TIMEOUT)
-        if proc.returncode != 0:
-            raise RuntimeError(f"tesla-control wake: {(proc.stderr or proc.stdout).strip()[-200:]}")
+        code, out, err = self._run("wake")
+        if code != 0:
+            raise RuntimeError(f"tesla-control wake: {(err or out).strip()[-200:]}")
         deadline = time.time() + BLE_WAKE_SECONDS
         while True:
-            proc = subprocess.run(self._ble_argv("state", "charge"), capture_output=True, text=True, timeout=BLE_TIMEOUT)
-            if proc.returncode == 0:
+            if self.checkpoint is not None:
+                self.checkpoint()  # the grid rule runs between polls: a hard stop never waits out a wake
+            code, out, err = self._run("state", "charge")
+            if code == 0:
                 return
             if time.time() >= deadline:
-                raise RuntimeError(f"car did not wake within {BLE_WAKE_SECONDS} s: {(proc.stderr or proc.stdout).strip()[-150:]}")
+                raise RuntimeError(f"car did not wake within {BLE_WAKE_SECONDS} s: {(err or out).strip()[-150:]}")
             time.sleep(5)
 
     def _ble(self, decision: Decision) -> str:
@@ -542,9 +611,9 @@ class Tesla:
 
     def _ble_steps(self, steps: list[list[str]]) -> None:
         for step in steps:
-            proc = subprocess.run(self._ble_argv(*step), capture_output=True, text=True, timeout=BLE_TIMEOUT)
-            if proc.returncode != 0:
-                out = (proc.stderr or proc.stdout).strip()
+            code, out, err = self._run(*step)
+            if code != 0:
+                out = (err or out).strip()
                 # Starting a car that is already charging is not a failure.
                 if any(word in out for word in ("already", "is_charging", "not_charging")):
                     continue
@@ -579,10 +648,10 @@ class Tesla:
         A stop that the car did not act on, or a start from the app, would
         otherwise leave the controller counting the car as shed load.
         """
-        proc = subprocess.run(self._ble_argv("state", "charge"), capture_output=True, text=True, timeout=BLE_TIMEOUT)
-        if proc.returncode != 0:
-            raise RuntimeError(f"tesla-control state: {(proc.stderr or proc.stdout).strip()[-200:]}")
-        charge = json.loads(proc.stdout).get("chargeState") or {}
+        code, out, err = self._run("state", "charge")
+        if code != 0:
+            raise RuntimeError(f"tesla-control state: {(err or out).strip()[-200:]}")
+        charge = json.loads(out).get("chargeState") or {}
         states = charge.get("chargingState") or {}
         # The protobuf JSON spells the state as {"Charging": {}}.
         charging_state = next(iter(states), None) if isinstance(states, dict) else str(states)
@@ -656,14 +725,13 @@ def budget(
 ) -> tuple[float, float, bool, str]:
     """PV surplus for the car, how much the battery may add by policy, whether policy allowed it, and why."""
     inverter = config["inverter"]
-    watts_per_amp = config["tesla"]["charge_voltage"] * config["tesla"]["phases"]
     if plant.load_watts is None:
         other = inverter["shed_other_load_watts"]
     else:
         # The inverter's AC load includes the car, so take the car back out: what the car-circuit
         # meter measures when there is one, else the amps we asked for.
         measured = metered(plant)
-        car = (measured if measured is not None else state.amps * watts_per_amp) if state.charging else 0
+        car = (measured if measured is not None else state.amps * watts_per_amp(state, config)) if state.charging else 0
         other = max(0.0, plant.load_watts - car)
     pv_surplus = plant.pv_watts - inverter["idle_watts"] - other
     reason = f"pv {plant.pv_watts:.0f} - idle {inverter['idle_watts']:.0f} - other {other:.0f}"
@@ -689,8 +757,8 @@ def budget(
     else:
         ok = volts >= settings["battery_min_volts"]
         why = f"{volts:.1f} V {'>=' if ok else '<'} {settings['battery_min_volts']} V"
-    if ok and mode == "sun_only" and plant.pv_watts < settings["sun_min_watts"]:
-        ok, why = False, f"sun is down (pv < {settings['sun_min_watts']} W)"
+    if ok and mode == "sun_only" and not sun_up(plant, config, settings, time.time() if now is None else now):
+        ok, why = False, "sun is down"  # by PV, the forecast or the sun's height: a full battery throttles PV to nothing
     assist = float(settings["battery_assist_watts"]) if ok else 0.0
     return pv_surplus, assist, ok, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
 
@@ -729,8 +797,7 @@ def decide(
             return Decision("stop", 0, 0, why, "limit")
         return Decision("hold", 0, 0, why, "car")
 
-    tesla = config["tesla"]
-    watts_per_amp = tesla["charge_voltage"] * tesla["phases"]
+    per_amp = watts_per_amp(state, config)
     min_amps, max_amps = int(settings["min_amps"]), int(settings["max_amps"])
 
     pv_surplus, assist, ok, reason = budget(plant, state, config, settings, now)
@@ -746,18 +813,21 @@ def decide(
     steady = min(b for _, b in history)
 
     def amps_for(watts: float) -> int:
-        return max(0, min(max_amps, math.floor(watts / watts_per_amp))) if watts > 0 else 0
+        return max(0, min(max_amps, math.floor(watts / per_amp))) if watts > 0 else 0
 
     cooled = now - state.last_start_stop >= settings["start_stop_cooldown_seconds"]
     amp_cooled = now - state.last_amp_change >= settings["amp_step_cooldown_seconds"]
-    # A full shed battery makes the inverter throttle the panels, so spare solar is invisible
-    # until the car draws it. In the bonus tier the car starts at the minimum and probes upward
-    # one amp at a time while the battery is not being drained; the normal step-down logic
-    # answers a probe that went too far, and the next probe waits a while after that.
-    probe = (state.bonus and ok and plant.battery_watts is not None and plant.battery_watts >= -BONUS_PROBE_DRAIN_WATTS
+    # A full shed battery makes the inverter throttle the panels, so spare solar is invisible until
+    # the car draws it. Then (any time the battery is full and the sun is up, and in the bonus tier)
+    # the car starts at the minimum and probes upward one amp at a time while the battery is not
+    # being drained; the normal step-down logic answers a probe that went too far, and the next
+    # probe waits a while after that.
+    full = plant.battery_soc is not None and plant.battery_soc >= FULL_BATTERY_SOC and sun_up(plant, config, settings, now)
+    trial = "bonus" if state.bonus and ok else "full battery hides the sun" if full and ok else ""
+    probe = (bool(trial) and plant.battery_watts is not None and plant.battery_watts >= -BONUS_PROBE_DRAIN_WATTS
              and now - state.last_amp_down >= BONUS_PROBE_BACKOFF_SECONDS)
     decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason,
-                            bonus=state.bonus and ok, probe=probe)
+                            trial=trial, probe=probe)
     decision.policy_ok = ok
     return decision
 
@@ -770,15 +840,15 @@ def car_limit(state: ControllerState, settings: dict[str, Any]) -> int:
 def _decide_amps(
     state: ControllerState, settings: dict[str, Any], basis: float, steady: float, available: float,
     amps_for: Callable[[float], int], cooled: bool, amp_cooled: bool, min_amps: int, reason: str,
-    bonus: bool = False, probe: bool = False,
+    trial: str = "", probe: bool = False,
 ) -> Decision:
     if not state.charging:
         target = amps_for(steady)
-        if bonus and target < min_amps:
+        if trial and target < min_amps:
             # Spare solar cannot be seen while the full battery throttles the panels: try the minimum.
             if cooled:
-                return Decision("start", min_amps, basis, reason + f" | bonus: try {min_amps} A", "start")
-            return Decision("hold", 0, basis, reason + " | bonus ready, start/stop cooldown", "cooldown")
+                return Decision("start", min_amps, basis, reason + f" | {trial}: try {min_amps} A", "start")
+            return Decision("hold", 0, basis, reason + f" | {trial}: ready, start/stop cooldown", "cooldown")
         if steady >= settings["start_watts"] and target >= min_amps:
             if cooled:
                 return Decision("start", target, basis, reason + f" | start at {target} A", "start")
@@ -819,8 +889,10 @@ class Controller:
         self.cars = cars(config)
         self.state = ControllerState.load()
         self._pick_car()
-        self.tesla = Tesla(config, self.state.car_vin)
+        self.tesla = self._new_tesla(self.state.car_vin)
         self.tesla_key = self._tesla_key(config)
+        self._armed_sent: bool | None = None  # what the car Pi was last told about its dead-man stop
+        self._loop_read: tuple[Plant | None, str] = (None, "")  # this loop's inverter reading, from _safety_first
         self.history: deque[tuple[float, float]] = deque()
         self.last_plant: Plant | None = None
         self.last_tag = ""
@@ -835,6 +907,11 @@ class Controller:
     @staticmethod
     def _tesla_key(config: dict[str, Any]) -> str:
         return json.dumps([config["tesla"], config["tesla_api"]], sort_keys=True)
+
+    def _new_tesla(self, vin: str) -> Tesla:
+        tesla = Tesla(self.config, vin)
+        tesla.checkpoint = self._checkpoint
+        return tesla
 
     def _pick_car(self) -> None:
         """Keep the car on the plug one of the configured cars (first start, or a VIN changed in Settings)."""
@@ -862,7 +939,7 @@ class Controller:
         if state.fast:
             self._end_fast("another car is on the plug")
         state.swap_car(vin)
-        self.tesla = Tesla(self.config, vin)
+        self.tesla = self._new_tesla(vin)
         state.last_error = ""
         self.history.clear()
         self.step = None
@@ -889,8 +966,9 @@ class Controller:
             if vin == state.car_vin:
                 continue
             saved = state.others.setdefault(vin, {})
-            tesla = Tesla(self.config, vin)
+            tesla = self._new_tesla(vin)
             try:
+                self._checkpoint()  # the grid rule between cars: a stop never waits for the second car
                 try:
                     snap = tesla.snapshot()
                 except RuntimeError as exc:
@@ -902,6 +980,11 @@ class Controller:
                     saved["last_wake"] = now
                     tesla.wake()
                     snap = tesla.snapshot()
+            except StopSent:
+                raise
+            except CarPiOffline as exc:
+                self._zero_link(exc)
+                return
             except Exception as exc:
                 if self._no_contact(str(exc)):
                     if not str(saved.get("car_note") or "").startswith("away"):
@@ -949,9 +1032,14 @@ class Controller:
                 continue
             saved["last_parked_check"] = now
             state.save()
-            tesla = Tesla(self.config, car["vin"])
+            tesla = self._new_tesla(car["vin"])
             try:
                 snap = tesla.snapshot()
+            except StopSent:
+                raise
+            except CarPiOffline as exc:
+                self._zero_link(exc)
+                return
             except Exception as exc:
                 if not self._no_contact(str(exc)) and "verify success" not in str(exc):
                     log(f"{car['name']} state skipped: {exc}")
@@ -996,26 +1084,70 @@ class Controller:
             note += f", {soc:.0f}% of {limit}%" if limit else f", {soc:.0f}%"
         return note
 
-    def check_zero(self) -> None:
-        """ble backend: is the car Pi answering SSH? Shown on the Live tab as the car note."""
+    def _zero_link(self, down: CarPiOffline | None) -> None:
+        """ble over a car Pi: the ssh link just failed (down) or just worked (None). There is no separate
+        link test any more; every command and heartbeat to the car Pi is the test. Shown on the Live tab
+        as the car note while it is down; the car itself is asked again once the link is back."""
         state = self.state
-        ble = self.config["tesla_api"].get("ble", {})
-        if not ble.get("ssh_host"):
-            return
-        try:
-            proc = subprocess.run(["ssh", *ssh_options(), ssh_target(ble["ssh_host"]), "true"], capture_output=True, text=True, timeout=20)
-            note = "zero ok" if proc.returncode == 0 else f"zero offline: {(proc.stderr.strip().splitlines() or ['ssh failed'])[-1][:120]}"
-        except (OSError, subprocess.SubprocessError) as exc:
-            note = f"zero offline: {exc}"[:150]
         was_offline = state.car_note.startswith("zero offline")
-        if state.car_note and (note != "zero ok") != was_offline:
-            log(f"pi zero link: {note}")
-            self.event("car", f"pi zero link: {note}", action="zero")
-        if note != "zero ok":
+        if down is not None:
+            note = f"zero offline: {down}"[:150]
+            if not was_offline:
+                log(f"car Pi link: {note}")
+                self.event("car", f"car Pi link: {note}", action="zero")
             state.car_note = note
-        elif was_offline or not state.car_note:
-            state.car_note = note  # link is back; the car itself is asked next
-        # otherwise the link is fine: keep what the car last said about itself
+        elif was_offline:
+            log("car Pi link is back")
+            self.event("car", "car Pi link is back", action="zero")
+            state.car_note = ""  # the car itself says the rest
+
+    def _checkpoint(self) -> None:
+        """Between the steps of a slow car query: feed the watchdog and run the grid rule, so a hard stop
+        waits for at most one Bluetooth command instead of a whole wake-and-ask round (minutes)."""
+        sd_notify()
+        if self._safety_first(time.time()):
+            raise StopSent()
+
+    def _heartbeat(self, now: float) -> None:
+        """Keep the car Pi's dead-man stop armed while a session of ours runs and disarmed otherwise
+        (zero/deadman.sh stops the car when the shed falls silent mid-session: Wi-Fi down, Pi dead). Every
+        car command carries the state along; this adds a plain ssh only when armed flips, or when nothing
+        has gone to the car Pi for HEARTBEAT_SECONDS while armed."""
+        state, tesla = self.state, self.tesla
+        ble = self.config["tesla_api"].get("ble", {})
+        if tesla.backend != "ble" or not ble.get("ssh_host") or not tesla.live:
+            tesla.armed = None
+            return
+        armed = state.charging and not state.other_circuit and not (state.fast and not state.fast_floor)
+        tesla.armed = armed
+        last = max(state.last_heartbeat, float(getattr(tesla, "last_run", 0.0)))
+        if armed == self._armed_sent and (not armed or now - last < HEARTBEAT_SECONDS):
+            return
+        state.last_heartbeat = now  # also after a failure: no retry storm while the link is down
+        try:
+            tesla.heartbeat()
+            self._armed_sent = armed
+            self._zero_link(None)
+        except CarPiOffline as exc:
+            self._zero_link(exc)
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            log(f"car Pi heartbeat skipped: {exc}")
+        self._deadman_check(now)
+
+    def _deadman_check(self, now: float) -> None:
+        """The car Pi reports that its dead-man timer stopped the car while this Pi was out of touch."""
+        fired = str(getattr(self.tesla, "deadman_fired", "") or "")
+        if not fired:
+            return
+        self.tesla.deadman_fired = ""
+        state = self.state
+        log(f"dead-man stop on the car Pi: {fired}")
+        self.event("car", f"the car Pi stopped the car on its own, no word from the shed: {fired}", action="deadman")
+        notify(self.config, "Dead-man stop", f"The car Pi stopped the car itself because the shed Pi fell silent: {fired}",
+               key="deadman", min_gap=0)
+        if state.charging:
+            state.charging, state.amps, state.last_start_stop = False, 0, now
+            state.save()
 
     def _start_worthy(self) -> bool:
         plant, inverter = self.last_plant, self.config["inverter"]
@@ -1148,6 +1280,8 @@ class Controller:
         state.car_ready = False
         log(f"car away: no Bluetooth contact ({error[:100]})")
         self.event("car", "car away: no Bluetooth contact", action="away", error=error[:200])
+        notify(self.config, "Car away", f"{self.car_name()} is out of Bluetooth range of the car Pi"
+               + (" while it was charging from the shed" if state.charging else "") + ".", key="away", min_gap=3600)
         if state.bonus:
             self._end_bonus(now, "car away")
         state.save()
@@ -1188,11 +1322,13 @@ class Controller:
         probe.car_ready, probe.charging, probe.amps = True, False, 0
         return decide(plant, probe, self.config, self.settings, deque(), now).tag in {"start", "cooldown"}
 
-    def refresh_car(self, now: float) -> None:
-        """Ask the car what it is doing: every 2 min while it should be charging or the
-        load looks like it is, otherwise every 30 min (a Bluetooth query can wake a sleeping car)."""
+    def refresh_car(self, now: float) -> bool:
+        """Ask the car what it is doing: every 5 min while it should be charging or the load looks like it
+        is, otherwise every 30 min (a Bluetooth query does not wake a sleeping car). With a meter on the car
+        outlet a session that stops drawing is asked about within a minute instead. Returns True when a
+        safety stop went out in the middle of it, which ends this loop."""
         state = self.state
-        interval = 120
+        interval = CHARGING_REFRESH_SECONDS
         if self.tesla.backend == "ble" and not state.charging and not state.fast and not self._car_sized_load():
             if state.car_note.startswith("complete"):
                 # At its limit: an hourly check only, so a car that has left is noticed. The query
@@ -1204,6 +1340,15 @@ class Controller:
                 # noon is not ignored for half an hour.
                 interval = 300 if (self._start_worthy() or self._would_start(now)
                                    or any(self._would_start(now, car) for car in state.others.values())) else 1800
+        measured = metered(self.last_plant)
+        if state.charging and not state.fast and measured is not None and measured < METER_LOW_WATTS:
+            # The outlet reads nothing although we think the car charges: it stopped on its own (full, app,
+            # schedule) or it was unplugged. Ask it now, once a minute of that has passed.
+            state.meter_low_since = state.meter_low_since or now
+            if now - state.meter_low_since >= 60 and now - state.last_car_refresh >= 90:
+                interval = 0
+        else:
+            state.meter_low_since = 0.0
         wake = False
         if state.fast and not state.car_max_amps and not state.car_note.startswith("away"):
             # A fast charge cannot start until the car says what its plug allows: keep asking, awake.
@@ -1211,35 +1356,45 @@ class Controller:
         if CHECK_CAR_PATH.exists():  # "Check car" button on the dashboard: always a real answer, so wake the car
             CHECK_CAR_PATH.unlink(missing_ok=True)
             interval, wake = 0, True
-        self.check_parked_cars(now, force=wake)
-        if now - state.last_car_refresh < interval:
-            return
-        state.last_car_refresh = now
-        if self.tesla.backend == "ble":
-            self.check_zero()
-            if state.car_note.startswith("zero offline"):
-                return
         try:
-            if wake or self._wake_due(now):
-                # A sleeping car does not answer and plugging it in does not wake it, so a car last
-                # seen unplugged would be ignored all night. When the policy would charge it right
-                # now, wake it once an hour and ask.
-                state.last_wake = now
-                self._busy("waking the car (up to a minute)")
-                self.tesla.wake()
-            if self.tesla.backend == "ble":
-                self._busy("asking the car what it is doing")
-            snap = self.tesla.snapshot()
-            sd_notify()
-        except Exception as exc:
-            snap = None
-            if self._no_contact(str(exc)):
-                self.car_away(now, str(exc))
-            elif not state.car_note.startswith("away"):
-                log(f"car state skipped: {exc}")
-        if snap is not None:
-            self._apply_snapshot(snap, now)
-        self.probe_other_cars(now, wake)
+            self.check_parked_cars(now, force=wake)
+            if now - state.last_car_refresh < interval:
+                return False
+            state.last_car_refresh = now
+            try:
+                if wake or self._wake_due(now):
+                    # A sleeping car does not answer and plugging it in does not wake it, so a car last
+                    # seen unplugged would be ignored all night. When the policy would charge it right
+                    # now, wake it once an hour and ask.
+                    state.last_wake = now
+                    self._busy("waking the car (up to a minute)")
+                    self.tesla.wake()
+                if self.tesla.backend == "ble":
+                    self._busy("asking the car what it is doing")
+                snap = self.tesla.snapshot()
+                sd_notify()
+                self._zero_link(None)
+            except StopSent:
+                raise
+            except CarPiOffline as exc:
+                self._zero_link(exc)
+                return False
+            except Exception as exc:
+                snap = None
+                self._zero_link(None)  # the car Pi answered, even if the car did not
+                if self._no_contact(str(exc)):
+                    self.car_away(now, str(exc))
+                elif not state.car_note.startswith("away"):
+                    log(f"car state skipped: {exc}")
+            if snap is not None:
+                self._apply_snapshot(snap, now)
+            self._checkpoint()
+            self.probe_other_cars(now, wake)
+        except StopSent:
+            return True
+        finally:
+            self._deadman_check(now)
+        return False
 
     def _apply_snapshot(self, snap: dict[str, Any], now: float) -> None:
         """What the car on the plug just said about itself."""
@@ -1354,17 +1509,18 @@ class Controller:
                     state.steps_other, state.step_fails = "", 0  # the meter sees the car: the amp-step guess was wrong
                 return ""
             why = f"it draws {car_watts:.0f} W but the car outlet meter shows {max(0.0, outlet):.0f} W"
-            if (not other_car and plant.load_watts is not None
-                    and plant.load_watts - self.config["inverter"]["shed_other_load_watts"] >= 0.8 * car_watts):
-                # The inverter carries that much too: a clamp that is open or on the wrong wire looks exactly like this.
-                why += f" (the shed load carries {plant.load_watts:.0f} W: check the clamp)"
-                if time.time() - self.meter_warned >= 3600:
-                    self.meter_warned = time.time()
-                    log(f"car outlet meter disagrees with the shed load: {why}")
-                    self.event("car", f"car outlet meter shows {max(0.0, outlet):.0f} W while the car draws {car_watts:.0f} W "
-                               f"and the shed load carries {plant.load_watts:.0f} W: check the CT clamp and the meter wiring",
-                               action="meter_check", meter=round(outlet), car_watts=round(car_watts))
-            return why
+            if other_car or plant.load_watts is None or plant.load_watts - self.config["inverter"]["shed_other_load_watts"] < 0.8 * car_watts:
+                return why
+            # The inverter carries the car's watts while the meter sees none: that is a CT clamp that is open
+            # or on the wrong wire, not a car on a house circuit. Say so, and let the shed load decide below
+            # as if there were no meter, so the grid rule stays on the car.
+            if time.time() - self.meter_warned >= 3600:
+                self.meter_warned = time.time()
+                detail = (f"car outlet meter shows {max(0.0, outlet):.0f} W while the car draws {car_watts:.0f} W "
+                          f"and the shed load carries {plant.load_watts:.0f} W: check the CT clamp and the meter wiring")
+                log(f"{detail}; going by the shed load until then")
+                self.event("car", detail, action="meter_check", meter=round(outlet), car_watts=round(car_watts))
+                notify(self.config, "Check the CT clamp", detail, key="meter_check", min_gap=3600)
         if not other_car and self.state.steps_other:
             return self.state.steps_other
         if (snap.get("charging_state") == "Charging" and car_watts >= 500 and plant is not None
@@ -1393,8 +1549,8 @@ class Controller:
 
     def _begin_step(self, old_amps: int, amps: int, now: float) -> None:
         """A start or amp change just went to the car: note the shed load before it."""
-        state, tesla = self.state, self.config["tesla"]
-        expected = (amps - old_amps) * float(tesla["charge_voltage"]) * float(tesla["phases"])
+        state = self.state
+        expected = (amps - old_amps) * watts_per_amp(state, self.config)
         before = self._load_avg(now - 30, now)
         if abs(expected) < STEP_MIN_WATTS or before is None or state.other_circuit or state.fast or metered(self.last_plant) is not None:
             self.step = None  # (a meter on the car circuit answers the question directly)
@@ -1462,6 +1618,8 @@ class Controller:
         label = f"limit {decision.limit}%" if decision.action == "limit" else f"{decision.action} {decision.amps} A"
         try:
             result = self.tesla.apply(decision)
+        except StopSent:
+            return "not sent: a safety stop went out first"  # the wake inside this command ran the grid rule
         except Exception as exc:
             state.last_error = str(exc)[:300]
             if decision.action == "limit":
@@ -1533,6 +1691,7 @@ class Controller:
         config, settings, state = self.config, self.settings, self.state
         plant, error = self.reader.read()
         self.last_plant = plant
+        self._loop_read = (plant, error)
         self._log_load(plant, now)
         if not state.charging or state.other_circuit or state.away or (state.fast and not state.fast_floor):
             return False  # nothing of ours to stop (the classic fast charge may use the grid by design)
@@ -1574,7 +1733,7 @@ class Controller:
         self._pick_car()
         if self._tesla_key(config) != self.tesla_key or self.tesla.vin != self.state.car_vin:
             changed = self._tesla_key(config) != self.tesla_key
-            self.tesla, self.tesla_key = Tesla(config, self.state.car_vin), self._tesla_key(config)
+            self.tesla, self.tesla_key = self._new_tesla(self.state.car_vin), self._tesla_key(config)
             self.state.last_error = ""
             if changed:
                 log(f"car connection settings changed; backend is now {self.tesla.backend}")
@@ -1584,7 +1743,9 @@ class Controller:
 
         if self._safety_first(now):
             return
-        self.refresh_car(now)
+        self._heartbeat(now)
+        if self.refresh_car(now):
+            return  # a safety stop went out while the car was being asked
         if self.fast_charge(now):
             return
         paused = ""
@@ -1608,9 +1769,10 @@ class Controller:
         if state.released:
             state.released = False
             state.save()
-        plant, error = self.reader.read()
-        self.last_plant = plant
-        self._log_load(plant, now)
+        plant, error = self._loop_read  # read at the top of this loop by _safety_first
+        if time.time() - now > 2:  # the car query took a while: decide on fresh numbers
+            plant, error = self.reader.read()
+            self.last_plant = plant
         if state.other_circuit:
             # Plugged into a house circuit: no solar to manage, so no amps, starts or stops from us.
             why = f"car is on another circuit ({state.other_circuit}); leaving it alone"
@@ -1749,6 +1911,8 @@ class Controller:
         if decision.action not in {"hold", "paused"} or decision.tag != self.last_tag or now - self.last_log >= 300 or result:
             pv = f"pv={plant.pv_watts:5.0f}W soc={plant.battery_soc}" if plant else "pv=?"
             log(f"{decision.action:6} {decision.amps:2}A  {pv}  {decision.reason}  {result}".rstrip())
+            if decision.action == "stop" and decision.tag in {"hard", "no_data"}:
+                notify(self.config, "Shed solar: car stopped", f"{decision.reason}. {result}".strip()[:400], key="safety_stop")
             if decision.tag != self.last_tag and (decision.tag in self.NOTABLE or self.last_tag in self.NOTABLE):
                 self.event("situation", decision.reason, tag=decision.tag, was=self.last_tag, action=decision.action, amps=decision.amps)
             if decision.tag != self.last_tag:
@@ -1781,7 +1945,7 @@ class Controller:
                 # Draw on the inverter-fed circuit only: a car on a house circuit is not shed load.
                 # Measured by the car-circuit meter when there is one, else amps x volts.
                 "car_watts": (round(metered(plant)) if metered(plant) is not None
-                              else round(state.amps * self.config["tesla"]["charge_voltage"] * self.config["tesla"]["phases"]))
+                              else round(state.amps * watts_per_amp(state, self.config)))
                 if state.charging and not state.other_circuit else 0,
                 "car_meter_watts": None if metered(plant) is None else round(metered(plant)),
                 "fast": state.fast,
@@ -1833,7 +1997,10 @@ class Controller:
             return
         if self.state.charging and self.tesla.live and not self.state.away:
             log("service stopping; stopping the car")
-            log(self.command(Decision("stop", 0, 0, "service stopping", "exit", urgent=True), time.time()))
+            result = self.command(Decision("stop", 0, 0, "service stopping", "exit", urgent=True), time.time())
+            log(result)
+            notify(self.config, "Shed solar: charger stopped", f"The charger service stopped mid-session; stop sent to the car: {result}"[:400],
+                   key="charger_stop")
 
 
 def wait_for_loop(seconds: float, step: float = 0.5) -> bool:

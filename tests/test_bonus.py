@@ -121,6 +121,8 @@ def test_bonus_steps_down_when_the_battery_drains() -> None:
 def controller() -> charger.Controller:
     c = charger.Controller(CONFIG)
     c.state = state()
+    c.reader.read = lambda: (c.last_plant, "")  # the grid rule re-reads the inverter between car queries: keep the test's plant
+    c.tesla.heartbeat = lambda: None  # no ssh to a car Pi from the tests
     return c
 
 

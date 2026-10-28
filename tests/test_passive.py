@@ -211,6 +211,21 @@ def test_a_cloud_is_ridden_out_before_a_stop() -> None:
     charger.decide(plant(12, 0, soc=60, pv=2000), st2, CONFIG, cfg, deque(), NOON + 30)
     d = charger.decide(dark, st2, CONFIG, cfg, deque(), NOON + 301)
     assert d.action == "hold" and d.tag == "dip", d
+    # Below the battery's floor (reserve, 32% < 40%) the battery is the shed's: no grace, stop at once.
+    low = settings(battery_mode="reserve", battery_min_soc=40, start_stop_cooldown_seconds=300)
+    st3 = state(charging=True, amps=12, car_soc=50, car_ready=True, last_start_stop=NOON - 3600, last_amp_change=NOON - 3600)
+    d = charger.decide(plant(12, 0, soc=32, pv=5), st3, CONFIG, low, deque(), NOON)
+    assert d.action == "stop", d
+    # Above the floor one bad PV reading does not cut the amps; a minute of it does.
+    st4 = state(charging=True, amps=12, car_soc=50, car_ready=True, last_start_stop=NOON - 3600, last_amp_change=NOON - 3600)
+    hist: deque = deque()
+    sunny, blip = plant(12, 0, soc=60, pv=2000), plant(12, 0, soc=60, pv=5)
+    low = settings(battery_mode="reserve", battery_min_soc=40, battery_assist_watts=1000, smooth_seconds=60)
+    charger.decide(sunny, st4, CONFIG, low, hist, NOON)
+    d = charger.decide(blip, st4, CONFIG, low, hist, NOON + 10)
+    assert d.action == "hold" and d.amps == 12, d
+    d = charger.decide(blip, st4, CONFIG, low, hist, NOON + 75)
+    assert d.action == "set" and d.amps < 12, d
     # Grid in: stop at once, no grace.
     grid = plant(12, 0, soc=60, pv=5)
     grid.grid_active, grid.inverter_mode = True, "L"

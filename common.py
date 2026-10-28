@@ -169,6 +169,7 @@ NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
     "start_stop_cooldown_seconds": (300, 60, 3600, "Minimum time between start and stop (s)"),
     "amp_step_cooldown_seconds": (45, 10, 600, "Minimum time between amp changes (s)"),
     "smooth_seconds": (60, 0, 600, "Sun must hold this long before starting or raising amps (s)"),
+    "low_sun_grace_seconds": (300, 0, 1800, "Low sun must last this long before stopping (s)"),
     "inverter_poll_seconds": (5, 2, 60, "Read the inverter every (s)"),
     # Bonus tier: when the shed battery is full, spare solar may take the car past its normal limit.
     "bonus_car_limit": (80, 50, 100, "Bonus: car charge limit (%)"),

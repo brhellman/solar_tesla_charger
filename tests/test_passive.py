@@ -190,6 +190,35 @@ def test_car_that_drove_off_mid_session_stops_showing_charging() -> None:
     print("test_car_that_drove_off_mid_session_stops_showing_charging: ok")
 
 
+def test_a_cloud_is_ridden_out_before_a_stop() -> None:
+    """PV drops to nothing while charging at 12 A: hold for the first minute (the inverter's PV sweep),
+    then minimum amps, and stop only once low_sun_grace_seconds have passed. The grid rule stays instant."""
+    cfg = settings(battery_mode="sun_only", low_sun_grace_seconds=300, smooth_seconds=60, amp_step_cooldown_seconds=45,
+                   start_stop_cooldown_seconds=300)
+    st = state(charging=True, amps=12, car_soc=50, car_ready=True, car_note="charging, 50% of 70%",
+               last_start_stop=NOON - 3600, last_amp_change=NOON - 3600)
+    dark = plant(12, 0, soc=60, pv=5)
+    d = charger.decide(dark, st, CONFIG, cfg, deque(), NOON)
+    assert d.action == "hold" and d.amps == 12 and d.tag == "dip", d
+    d = charger.decide(dark, st, CONFIG, cfg, deque(), NOON + 70)
+    assert d.action == "set" and d.amps == cfg["min_amps"] and d.tag == "dip", d
+    d = charger.decide(dark, st, CONFIG, cfg, deque(), NOON + 301)
+    assert d.action == "stop", d
+    # The sun comes back inside the grace: the clock resets.
+    st2 = state(charging=True, amps=12, car_soc=50, car_ready=True, car_note="charging, 50% of 70%",
+                last_start_stop=NOON - 3600, last_amp_change=NOON - 3600)
+    charger.decide(dark, st2, CONFIG, cfg, deque(), NOON)
+    charger.decide(plant(12, 0, soc=60, pv=2000), st2, CONFIG, cfg, deque(), NOON + 30)
+    d = charger.decide(dark, st2, CONFIG, cfg, deque(), NOON + 301)
+    assert d.action == "hold" and d.tag == "dip", d
+    # Grid in: stop at once, no grace.
+    grid = plant(12, 0, soc=60, pv=5)
+    grid.grid_active, grid.inverter_mode = True, "L"
+    d = charger.decide(grid, state(charging=True, amps=12, car_ready=True), CONFIG, cfg, deque(), NOON)
+    assert d.action == "stop" and d.urgent, d
+    print("test_a_cloud_is_ridden_out_before_a_stop: ok")
+
+
 if __name__ == "__main__":
     test_full_battery_starts_a_trial_without_the_bonus()
     test_hard_stop_goes_out_in_the_middle_of_a_wake()
@@ -198,4 +227,5 @@ if __name__ == "__main__":
     test_meter_notices_a_stop_without_polling()
     test_watts_per_amp_follows_the_cars_volts()
     test_car_that_drove_off_mid_session_stops_showing_charging()
+    test_a_cloud_is_ridden_out_before_a_stop()
     print("all passive tests passed")

@@ -184,6 +184,7 @@ class ControllerState:
     last_wake: float = 0.0  # when we last woke the car just to ask it what it is doing
     last_heartbeat: float = 0.0  # when the car Pi last heard from us outside a car command (dead-man stop)
     meter_low_since: float = 0.0  # the car outlet has read (nearly) nothing since then while we think the car charges
+    low_since: float = 0.0  # the surplus has been below keep_watts since then while charging (a cloud)
     away_idle_since: float = 0.0  # the car is away and nothing car-sized has drawn since then while we think it charges
     # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
     # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
@@ -827,8 +828,15 @@ def decide(
     trial = "bonus" if state.bonus and ok else "full battery hides the sun" if full and ok else ""
     probe = (bool(trial) and plant.battery_watts is not None and plant.battery_watts >= -BONUS_PROBE_DRAIN_WATTS
              and now - state.last_amp_down >= BONUS_PROBE_BACKOFF_SECONDS)
+    # A cloud is ridden out on the battery before a stop: the inverter's PV sweeps blink to near zero
+    # for a moment every half hour, and clouds can pass in a few minutes.
+    if state.charging and available < settings["keep_watts"]:
+        state.low_since = state.low_since or now
+    else:
+        state.low_since = 0.0
+    low_for = now - state.low_since if state.low_since else 0.0
     decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason,
-                            trial=trial, probe=probe)
+                            trial=trial, probe=probe, low_for=low_for)
     decision.policy_ok = ok
     return decision
 
@@ -841,7 +849,7 @@ def car_limit(state: ControllerState, settings: dict[str, Any]) -> int:
 def _decide_amps(
     state: ControllerState, settings: dict[str, Any], basis: float, steady: float, available: float,
     amps_for: Callable[[float], int], cooled: bool, amp_cooled: bool, min_amps: int, reason: str,
-    trial: str = "", probe: bool = False,
+    trial: str = "", probe: bool = False, low_for: float = 0.0,
 ) -> Decision:
     if not state.charging:
         target = amps_for(steady)
@@ -857,6 +865,12 @@ def _decide_amps(
         return Decision("hold", 0, basis, reason + " | not enough sun to start", "low")
 
     if available < settings["keep_watts"]:
+        grace = float(settings.get("low_sun_grace_seconds", 300))
+        if low_for < grace:
+            left = f"stop in {math.ceil((grace - low_for) / 60)} min if it lasts"
+            if low_for >= settings["smooth_seconds"] and state.amps > min_amps and amp_cooled:
+                return Decision("set", min_amps, available, reason + f" | low sun, down to {min_amps} A, {left}", "dip")
+            return Decision("hold", state.amps, available, reason + f" | low sun, holding {state.amps} A, {left}", "dip")
         if cooled:
             return Decision("stop", 0, available, reason + " | below keep threshold", "stop")
         return Decision("hold", state.amps, available, reason + " | would stop, cooldown", "cooldown")

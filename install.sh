@@ -49,11 +49,11 @@ echo 'KERNEL=="hidraw*", SUBSYSTEM=="hidraw", MODE="0660", GROUP="dialout"' |
   sudo tee /etc/udev/rules.d/90-sungold-hidraw.rules >/dev/null
 sudo udevadm control --reload-rules && sudo udevadm trigger || true
 
-step "Keep the system journal small and in RAM (spares the SD card)"
-sudo mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=40M\n' |
+step "Keep the system journal on disk, capped (survives reboots, so crashes can be traced)"
+sudo mkdir -p /etc/systemd/journald.conf.d /var/log/journal
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=200M\nSystemKeepFree=1G\nMaxFileSec=1week\nMaxRetentionSec=6month\nSyncIntervalSec=1m\n' |
   sudo tee /etc/systemd/journald.conf.d/solar.conf >/dev/null
-sudo systemctl restart systemd-journald || true
+sudo systemctl restart systemd-journald && sudo journalctl --flush || true
 
 step "No swap file on the SD card (these services never need one)"
 if systemctl list-unit-files dphys-swapfile.service >/dev/null 2>&1; then

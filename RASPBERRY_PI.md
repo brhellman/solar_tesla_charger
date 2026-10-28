@@ -65,7 +65,7 @@ Pi tab › "Download backup" saves one zip with `config.json` (car token, VIN), 
 
 The first run also prepares the Pi for life in a shed, so you don't have to:
 
-- journal in RAM and no swap file, so the SD card is barely written
+- journal on disk but capped (200 MB shed, 100 MB car, 6 months) so a crash or power cut can be traced after the reboot; no swap file
 - Wi-Fi power saving off, which is what usually makes a remote Pi vanish from the network
 - the Pi 4's hardware watchdog, so a locked-up kernel reboots itself within 15 s (needs one reboot after the first install; the installer says so)
 - automatic security updates every day (`auto_updates.sh`, unattended-upgrades). When an update needs a reboot, the Pi reboots at 03:30 (the car Pi at 03:00), when there is no sun to charge from. Run `sudo ./auto_updates.sh` to set it up again.

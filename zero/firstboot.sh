@@ -58,10 +58,10 @@ for r in /sys/class/rfkill/rfkill*; do
 done
 usermod -aG netdev,systemd-journal "$USER_NAME" 2>/dev/null || true
 
-echo "--- journal in RAM, no swap, Wi-Fi power saving off"
-mkdir -p /etc/systemd/journald.conf.d
-printf '[Journal]\nStorage=volatile\nRuntimeMaxUse=20M\n' > /etc/systemd/journald.conf.d/solar.conf
-systemctl restart systemd-journald || true
+echo "--- journal on disk (capped), no swap, Wi-Fi power saving off"
+mkdir -p /etc/systemd/journald.conf.d /var/log/journal
+printf '[Journal]\nStorage=persistent\nSystemMaxUse=100M\nSystemKeepFree=1G\nMaxFileSec=1week\nMaxRetentionSec=6month\nSyncIntervalSec=1m\n' > /etc/systemd/journald.conf.d/solar.conf
+systemctl restart systemd-journald && journalctl --flush || true
 if systemctl list-unit-files dphys-swapfile.service >/dev/null 2>&1; then
   systemctl disable --now dphys-swapfile >/dev/null 2>&1 || true
   dphys-swapfile uninstall >/dev/null 2>&1 || true

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """A watt meter on the car circuit: Peacefair PZEM-016 over RS485 (Modbus RTU).
 
-The PZEM-016 is powered from the circuit it measures (L and N on its screw
-terminals, 80-260 V AC) and reads the current through a split-core CT clamped
-around that circuit's hot conductor. Its RS485 side goes to a USB adapter on
-the Pi (the FTDI SH-U11 was used here: A+ to A, B- to B). Modbus RTU at 9600
+The PZEM-016 measures from the circuit itself (screws 3 L and 4 N, 80-260 V AC)
+and reads the current through a split-core CT (screws 1 and 2) clamped around
+that circuit's hot conductor. Its isolated RS485 port (GND, A, B, 5V) goes to a
+USB adapter on the Pi (the FTDI SH-U11 was used here: T/R+ to A, T/R- to B) and
+takes 5 V from outside (the Pi's header, pins 2 and 6). Modbus RTU at 9600
 8N1, slave address 1 out of the box; 0xF8 is the general address every PZEM
 answers to, used by the setup commands below.
 
@@ -286,7 +287,7 @@ def main(argv: list[str]) -> int:
             time.sleep(1)
     except MeterError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("Checks: A/B swapped on the adapter? L and N on the meter live (its RS485 side is dead without them)? "
+        print("Checks: A/B swapped on the adapter? 5V and GND on the meter's RS485 port? L and N on the meter live? "
               "Is sungold-monitor stopped (it holds the port)?", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

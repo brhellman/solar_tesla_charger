@@ -184,6 +184,7 @@ class ControllerState:
     last_wake: float = 0.0  # when we last woke the car just to ask it what it is doing
     last_heartbeat: float = 0.0  # when the car Pi last heard from us outside a car command (dead-man stop)
     meter_low_since: float = 0.0  # the car outlet has read (nearly) nothing since then while we think the car charges
+    away_idle_since: float = 0.0  # the car is away and nothing car-sized has drawn since then while we think it charges
     # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
     # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
     other_circuit: str = ""
@@ -1286,6 +1287,23 @@ class Controller:
             self._end_bonus(now, "car away")
         state.save()
 
+    def _away_session_check(self, now: float) -> None:
+        """The car drove off in the middle of a session: it is away and the shed carries no car-sized
+        load. After a minute of that the session is over (a car that is only out of Bluetooth range
+        but still on the outlet keeps the load up, so it keeps counting as charging)."""
+        state = self.state
+        if not (state.charging and state.car_note.startswith("away")) or self.last_plant is None or self._car_sized_load():
+            state.away_idle_since = 0.0
+            return
+        state.away_idle_since = state.away_idle_since or now
+        if now - state.away_idle_since < 60:
+            return
+        log("car left while charging: no car-sized load on the shed; session ended")
+        self.event("car", "car left while charging (away, no car load on the shed)", action="cleared", reason="car away")
+        state.charging, state.amps, state.away_idle_since = False, 0, 0.0
+        state.last_start_stop = now
+        state.save()
+
     def car_unplugged(self, now: float) -> None:
         state = self.state
         state.car_ready, state.last_error, state.last_car_refresh = False, "", now
@@ -1340,6 +1358,7 @@ class Controller:
                 # noon is not ignored for half an hour.
                 interval = 300 if (self._start_worthy() or self._would_start(now)
                                    or any(self._would_start(now, car) for car in state.others.values())) else 1800
+        self._away_session_check(now)
         measured = metered(self.last_plant)
         if state.charging and not state.fast and measured is not None and measured < METER_LOW_WATTS:
             # The outlet reads nothing although we think the car charges: it stopped on its own (full, app,

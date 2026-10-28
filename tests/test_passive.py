@@ -170,6 +170,26 @@ def test_watts_per_amp_follows_the_cars_volts() -> None:
     print("test_watts_per_amp_follows_the_cars_volts: ok")
 
 
+def test_car_that_drove_off_mid_session_stops_showing_charging() -> None:
+    """The car leaves while charging: Bluetooth says it is away and the shed load drops to the shed's own
+    draw. After a minute the session is over. A car that is only out of Bluetooth range keeps its load
+    on the shed and keeps counting as charging."""
+    c = controller(charging=True, amps=12, car_note="away since 13:06, last 66% of 70%")
+    c.state.last_car_refresh = NOON  # no car query due in this test
+    c.last_plant = plant(0, 0, soc=70)
+    c.refresh_car(NOON)
+    assert c.state.charging, "a single low reading is not enough"
+    c.refresh_car(NOON + 61)
+    assert not c.state.charging and c.state.amps == 0 and not c.sent, (c.state.charging, c.sent)
+    c2 = controller(charging=True, amps=12, car_note="away since 13:06, last 66% of 70%")
+    c2.state.last_car_refresh = NOON
+    c2.last_plant = plant(12, 0, soc=70)
+    c2.refresh_car(NOON)
+    c2.refresh_car(NOON + 120)
+    assert c2.state.charging and c2.state.amps == 12
+    print("test_car_that_drove_off_mid_session_stops_showing_charging: ok")
+
+
 if __name__ == "__main__":
     test_full_battery_starts_a_trial_without_the_bonus()
     test_hard_stop_goes_out_in_the_middle_of_a_wake()
@@ -177,4 +197,5 @@ if __name__ == "__main__":
     test_heartbeat_arms_only_while_a_session_runs()
     test_meter_notices_a_stop_without_polling()
     test_watts_per_amp_follows_the_cars_volts()
+    test_car_that_drove_off_mid_session_stops_showing_charging()
     print("all passive tests passed")

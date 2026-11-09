@@ -395,6 +395,17 @@ def test_settings_rules() -> None:
     assert settings()["bonus_enabled"] is True and settings(bonus_enabled=False)["bonus_enabled"] is False
 
 
+def test_new_normal_limit_goes_out_now() -> None:
+    c = controller()
+    st = c.state
+    st.bonus_day = datetime.fromtimestamp(NOON).date().isoformat()
+    st.car_soc, st.car_note, st.car_limit_wanted, st.car_limit_sent = 71, "complete, 71% of 70%", 70, 70
+    assert c.update_bonus(NOON, plant(0, 20, soc=60), settings()) is None  # 70 is still the setting: nothing owed
+    d = c.update_bonus(NOON, plant(0, 20, soc=60), settings(car_limit_normal=80))
+    assert d is not None and d.action == "limit" and d.limit == 80, d
+    assert st.car_limit_wanted == 80
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

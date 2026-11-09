@@ -1230,6 +1230,11 @@ class Controller:
                 amps = state.amps if state.charging else int(settings["min_amps"])
                 return Decision("limit", amps, 0, f"shed battery {plant.battery_soc:.0f}% is full and the sun is up: "
                                 f"bonus, car {state.car_soc:.0f}% may go to {bonus_limit}%", "bonus", limit=bonus_limit)
+        if not state.bonus and state.car_limit_wanted is not None and state.car_limit_wanted != normal:
+            # The normal limit was changed in Settings: the car gets the new one now, not tomorrow.
+            log(f"normal car limit is now {normal}% (was {state.car_limit_wanted}%)")
+            state.car_limit_wanted, state.limit_tries, state.last_limit_try = normal, 0, 0.0
+            state.save()
         # A limit change still owed to the car (back to normal after a bonus) goes out when the car
         # looks reachable, with a long pause after a failure and a daily cap: the Pi holds the limit itself.
         wanted = state.car_limit_wanted

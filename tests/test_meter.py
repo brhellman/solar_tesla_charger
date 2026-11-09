@@ -113,6 +113,31 @@ def _plant(load: float, meter_watts: float | None, age: float = 2.0) -> charger.
     return p
 
 
+charger.METER_RECHECK = (0.0, 3)  # no real waiting in the tests
+
+
+def test_meter_read_before_the_ramp_is_not_another_circuit() -> None:
+    """The car just started: its own numbers show the draw, the meter's last reading (taken before the ramp)
+    shows nothing. A fresh meter reading decides; a car that is drawing from the outlet is ours."""
+    c = controller(charging=False, amps=0)
+    c.last_plant = _plant(OTHER, 8.0)
+    reads = iter([_plant(OTHER, 8.0), _plant(OTHER + 840, 840.0)])
+    c.reader.read = lambda: (next(reads, c.last_plant), "")
+    c.tesla.snapshot = lambda: snap(7)
+    c.refresh_car(NOON)
+    assert not c.state.other_circuit and c.state.charging, c.state
+    # Already called another circuit by the meter, then the outlet shows a car's draw: the verdict is dropped.
+    c2 = controller(charging=False, amps=0)
+    c2.state.other_circuit = "it draws 2151 W but the car outlet meter shows 8 W"
+    c2.last_plant = _plant(OTHER + 5700, 5700.0)
+    c2.reader.read = lambda: (c2.last_plant, "")
+    c2.state.last_car_refresh = NOON - 10  # just asked: only the dropped verdict makes it ask again now
+    asked = []
+    c2.tesla.snapshot = lambda: asked.append(1) or snap(12)
+    c2.refresh_car(NOON)
+    assert asked and not c2.state.other_circuit and c2.state.charging, c2.state
+
+
 def snap(amps: int, state: str = "Charging") -> dict:
     return {"charging_state": state, "amps": amps, "actual_amps": amps if state == "Charging" else 0, "volts": 120,
             "max_amps": 12, "soc": 40, "limit": 70, "request_amps": amps}
@@ -231,6 +256,8 @@ if __name__ == "__main__":
     test_frames()
     test_find_meter_port_prefers_ftdi_and_skips_the_inverter()
     test_meter_tells_the_shed_car_from_a_heater()
+    test_meter_read_before_the_ramp_is_not_another_circuit()
+    print("test_meter_read_before_the_ramp_is_not_another_circuit: ok")
     test_meter_overrides_the_amp_step_guess()
     test_meter_feeds_the_budget_and_the_status()
     test_other_car_probe_takes_our_session_out_of_the_meter()

@@ -83,6 +83,7 @@ METER_FRESH_SECONDS = 30  # a car-circuit meter reading older than this is ignor
 SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
 FULL_BATTERY_SOC = 99  # from here up the inverter throttles the panels: spare solar is invisible until the car draws it
 CHARGING_REFRESH_SECONDS = 300  # ask a charging car what it is doing this often (a car-circuit meter notices a stop sooner)
+METER_RECHECK = (3.0, 3)  # a meter that misses a charging car: read it again this often (s) and this many times first
 METER_LOW_WATTS = 100  # the car outlet below this while we think the car charges: ask the car, it may have stopped
 HEARTBEAT_SECONDS = 300  # while a session of ours runs, the car Pi hears from us at least this often (zero/deadman.sh)
 
@@ -1383,6 +1384,13 @@ class Controller:
                 interval = 300 if (self._start_worthy() or self._would_start(now)
                                    or any(self._would_start(now, car) for car in state.others.values())) else 1800
         self._away_session_check(now)
+        if state.other_circuit and "car outlet meter" in state.other_circuit and self._car_sized_load():
+            # The meter called it another circuit, and now the shed's car outlet carries a car's draw:
+            # that verdict was wrong (a reading taken while the car ramped up). Ask the car now.
+            log("the car outlet meter now shows a car's draw: the car is on the shed circuit after all")
+            self.event("car", "car outlet meter shows the car's draw; back on the shed circuit", action="circuit", circuit="")
+            state.other_circuit, interval = "", 0
+            state.save()
         measured = metered(self.last_plant)
         if state.charging and not state.fast and measured is not None and measured < METER_LOW_WATTS:
             # The outlet reads nothing although we think the car charges: it stopped on its own (full, app,
@@ -1547,6 +1555,17 @@ class Controller:
             outlet = measured
             if other_car and state.charging and not state.other_circuit:
                 outlet -= state.amps * shed_volts * float(tesla["phases"])  # our own session is on that outlet
+            if outlet < 0.5 * car_watts and not other_car:
+                # A car that just started ramps up for a few seconds and the meter is read every 5 s: a reading
+                # from before the ramp must not call it another circuit. Give the meter a few fresh readings.
+                pause, tries = METER_RECHECK
+                for _ in range(tries):
+                    time.sleep(pause)
+                    fresh, _err = self.reader.read()
+                    again = metered(fresh)
+                    if again is not None and again >= 0.5 * car_watts:
+                        outlet = again
+                        break
             if outlet >= 0.5 * car_watts:
                 if not other_car and state.steps_other:
                     state.steps_other, state.step_fails = "", 0  # the meter sees the car: the amp-step guess was wrong

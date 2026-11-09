@@ -238,6 +238,13 @@ class MeterThread(threading.Thread):
                     self.status = f"no voltage on the car circuit ({reading['volts']:.0f} V)"
                 else:
                     self.status = "ok"
+                legs = int(cfg.get("legs") or 1)
+                if legs == 2:
+                    # A 240 V car across both hots: the meter sees one hot to neutral (120 V) and the CT
+                    # one hot, whose current is the car's whole current. The car's power is twice that leg's.
+                    for key in ("volts", "watts", "wh_total"):
+                        if key in reading:
+                            reading[key] = reading[key] * 2
                 self._publish(reading)
             except Exception as exc:
                 self.errors += 1

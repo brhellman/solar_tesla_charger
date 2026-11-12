@@ -141,6 +141,20 @@ def test_srne_faults() -> None:
         m.history.event, m.notify = real_event, real_notify
 
 
+def test_srne_settings() -> None:
+    import sungold_monitor as m
+
+    # a real read from the shed inverter (2026-11-12), 48 V system
+    regs = {"E003": 48, "E004": 0, "E00C": 118, "E00E": 100, "E01B": 109, "E022": 135, "E00F": 8, "E01E": 13,
+            "E204": 2, "E20F": 2, "E210": 0, "E20A": 1450, "E21E": 2}
+    named = {r["menu"]: r["value"] for r in m.describe_settings(regs)}
+    assert named["14"] == "47.2 V" and named["15"] == "40.0 V" and named["04"] == "43.6 V" and named["05"] == "54.0 V"
+    assert named["59"] == "8 %" and named["58"] == "13 %" and named["08"].startswith("USE")
+    assert named["01"].startswith("SBU") and named["06"].startswith("SNU") and named["25"] == "off" and named["07"] == "145 A"
+    menus = [r["menu"] for r in m.describe_settings(regs)]
+    assert menus == sorted(menus, key=lambda x: x or "99")
+
+
 def test_forecast_and_day_zoom() -> None:
     import forecast
 

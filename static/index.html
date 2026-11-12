@@ -487,6 +487,11 @@
       <div class="reason" id="pinote"></div>
     </div>
     <div class="panel" style="margin-bottom:0.75rem">
+      <div class="k">Inverter settings</div>
+      <div class="kv" id="invset" style="margin-top:0.4rem"></div>
+      <p class="hint" id="invsetnote">Read from the inverter every 10 minutes, never written: change them on the inverter's panel. The number is the panel's menu item.</p>
+    </div>
+    <div class="panel" style="margin-bottom:0.75rem">
       <div class="k">Wi-Fi</div>
       <div class="hint" id="wifinow" style="margin-top:0.4rem"></div>
       <div class="row" style="margin-top:0.7rem; align-items:center">
@@ -1096,6 +1101,13 @@ async function loadPi() {
       const text = z.ok ? 'reachable: ' + z.result.split('\n').slice(1).map(l => l.split(': ')[1]).join(', ') : z.result;
       $('pirow' + (rows.length - 1)).outerHTML = cell(['Pi at the car', text], rows.length - 1);
     });
+  }).catch(() => {});
+  getJSON('/api/state').then(s => {
+    const set = s.inverter_settings;
+    if (!set || !(set.named || []).length) { $('invset').innerHTML = '<div class="hint">Not read yet (the inverter reader asks every 10 minutes).</div>'; return; }
+    $('invset').innerHTML = set.named.map(r => '<div title="register 0x' + esc(r.reg) + ' = ' + esc(r.raw) + '"><div class="k">' + (r.menu ? esc(r.menu) + ' \u00b7 ' : '') + esc(r.name) +
+      '</div><div class="v">' + esc(r.value) + '</div></div>').join('');
+    $('invsetnote').textContent = 'Read from the inverter at ' + hhmm(set.read_at) + ' (every 10 minutes), never written: change them on the inverter\'s panel. The number is the panel\'s menu item.';
   }).catch(() => {});
   $('pinote').textContent = p.sudo_ok ? '' : 'The dashboard cannot restart services or change Wi-Fi on this machine (no sudo allowlist). Run install.sh again.';
   $('wifinow').textContent = w.hotspot ? 'The Pi is running its fallback hotspot because it could not reach a known network. Join a network below; the hotspot goes away when that works.'

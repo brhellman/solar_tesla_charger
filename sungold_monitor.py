@@ -141,6 +141,54 @@ SRNE_FAULTS = {
 SRNE_INFO_FAULTS = frozenset({1, 4, 30, 31, 32, 59})
 
 
+# Inverter menu settings shown read-only on the Pi tab: (menu item, name, register, kind).
+# kind: "V" = 0.1 V of a 12 V battery (times system volts / 12, from 0xE003), "A" = 0.1 A, "%" = percent, "s" = seconds, or a dict of choices.
+SRNE_SETTINGS: list[tuple[str, str, str, Any]] = [
+    ("01", "Output priority", "E204", {0: "SOL (solar first)", 1: "UTI (grid first)", 2: "SBU (solar, battery, grid)"}),
+    ("06", "Charge priority", "E20F", {0: "CSO (solar first)", 1: "CUB (grid first)", 2: "SNU (solar + grid)", 3: "OSO (solar only)"}),
+    ("07", "Max charge current", "E20A", "A"),
+    ("08", "Battery type", "E004", {0: "USE (user-defined)", 1: "SLD", 2: "FLD", 3: "GEL", 6: "L14", 7: "L15", 8: "L16", 13: "N13", 14: "N14"}),
+    ("28", "Grid charge current limit", "E205", "A"),
+    ("04", "Battery to grid below", "E01B", "V"),
+    ("05", "Grid back to battery above", "E022", "V"),
+    ("14", "Low voltage alarm", "E00C", "V"),
+    ("12", "Over-discharge shutdown (delayed)", "E00D", "V"),
+    ("13", "Over-discharge delay", "E010", "s"),
+    ("15", "Discharge limit (instant shutdown)", "E00E", "V"),
+    ("35", "Output back on above", "E00B", "V"),
+    ("25", "Buzzer alarm", "E210", {0: "off", 1: "on"}),
+    ("23", "Overload auto restart", "E20D", {0: "off", 1: "on"}),
+    ("24", "Over-temperature auto restart", "E20E", {0: "off", 1: "on"}),
+    ("58", "Low battery alarm (SOC)", "E01E", "%"),
+    ("59", "Stop discharge at (SOC)", "E00F", "%"),
+    ("60", "Stop charge at (SOC)", "E01D", "%"),
+    ("61", "Switch to grid at (SOC)", "E01F", "%"),
+    ("62", "Back to battery at (SOC)", "E020", "%"),
+    ("", "Output phase mode", "E21E", {0: "parallel", 1: "three-phase", 2: "split phase (120/240)"}),
+]
+
+
+def describe_settings(regs: dict[str, int]) -> list[dict[str, Any]]:
+    out = []
+    scale = (regs.get("E003") or 12) / 12  # 48 V system: x4
+    for menu, name, reg, kind in sorted(SRNE_SETTINGS, key=lambda r: r[0] or "99"):
+        raw = regs.get(reg)
+        if raw is None:
+            continue
+        if isinstance(kind, dict):
+            value = kind.get(raw, f"unknown ({raw})")
+        elif kind == "V":
+            value = f"{raw / 10 * scale:.1f} V"
+        elif kind == "A":
+            value = f"{raw / 10:.0f} A"
+        elif kind == "%":
+            value = f"{raw & 0xFF} %"  # 0xE00F may pack two percentages; the low byte is the menu value
+        else:
+            value = f"{raw} {kind}"
+        out.append({"menu": menu, "name": name, "value": value, "reg": reg, "raw": raw})
+    return out
+
+
 def parse_srne_faults(regs: tuple[int, ...]) -> list[dict[str, Any]]:
     """0x0204-0x0207 (up to 4 active codes, 0 = empty slot) -> [{code, text, serious}]."""
     out: list[dict[str, Any]] = []
@@ -184,6 +232,8 @@ class SrneInverter:
         self.temps_retry_at = 0.0  # 0x0220.. temperatures; backed off 10 min when the firmware refuses them
         self.faults_retry_at = 0.0  # 0x0204.. fault codes; same back-off (some firmware keeps this range for a debug tool)
         self.faults_supported = True
+        self.settings: dict[str, Any] = {}  # menu settings blocks (0xE000.., 0xE200..), read every 10 min, read-only
+        self.settings_at = 0.0
 
     def open(self) -> None:
         import serial
@@ -263,7 +313,25 @@ class SrneInverter:
                 if "exception" in str(exc):
                     self.faults_supported = False  # the firmware refuses the range: stop asking
                 self.faults_retry_at = time.monotonic() + 600
+        if time.monotonic() >= self.settings_at:
+            self.settings_at = time.monotonic() + 600
+            self.read_settings()
+        state["inverter_settings"] = self.settings or None
         return state
+
+    def read_settings(self) -> None:
+        """The menu settings, raw, 16 registers at a time; a chunk the firmware
+        does not answer is left out. Never written: the panel stays the only way to change them."""
+        regs: dict[str, int] = {}
+        for base in (0xE000, 0xE200):
+            for start in range(base, base + 0x40, 0x10):
+                try:
+                    for i, value in enumerate(self.read(start, 0x10, retries=0)):
+                        regs[f"{start + i:04X}"] = value
+                except ModbusError:
+                    continue
+        if regs:
+            self.settings = {"read_at": time.time(), "regs": regs, "named": describe_settings(regs)}
 
 
 def _signed(value: int) -> int:

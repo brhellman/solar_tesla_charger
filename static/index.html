@@ -678,10 +678,12 @@ function showBanner(s, st, stale, chargerStale) {
   if (!chargerStale && (st.car || '').startsWith('zero offline')) lines.push('The Pi at the car is unreachable: ' + esc(st.car.replace('zero offline: ', '')) + '. The car cannot be commanded.');
   if (!chargerStale && st.paused) lines.push('Solar charging is paused ' + (st.pause_until ? 'until ' + hhmm(st.pause_until) : 'until you resume it') + '. <a href="#" onclick="togglePause(); return false">Resume now</a>');
   if (!chargerStale && st.last_error) lines.push('Last car command failed: ' + esc(st.last_error));
+  const faults = stale ? [] : (s.faults || []), serious = faults.some(f => f.serious);
+  for (const f of faults) lines.push((f.serious ? 'Inverter FAULT ' : 'Inverter notice ') + f.code + ': ' + esc(f.text) + (f.since ? ' (since ' + hhmm(f.since) + ')' : '') + '.');
   const b = $('banner');
   b.hidden = !lines.length;
   b.innerHTML = lines.join('<br>');
-  b.className = 'banner' + (stale || chargerStale || (st.car || '').startsWith('zero offline') ? '' : ' warn');
+  b.className = 'banner' + (stale || chargerStale || serious || (st.car || '').startsWith('zero offline') ? '' : ' warn');
 }
 async function loadToday() {
   try {

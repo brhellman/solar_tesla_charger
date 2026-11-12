@@ -110,6 +110,37 @@ def test_srne_temperatures() -> None:
     assert st["inverter_temp_c"] == 38.8
 
 
+def test_srne_faults() -> None:
+    import sungold_monitor as m
+
+    assert m.parse_srne_faults((0, 0, 0, 0)) == []
+    got = m.parse_srne_faults((30, 14, 30, 99))
+    assert [f["code"] for f in got] == [30, 14, 99]
+    assert not got[0]["serious"] and got[1]["serious"] and got[2]["text"] == "unknown code 99"
+
+    watch, logged = m.FaultWatch(), []
+    real_event, real_notify = m.history.event, m.notify
+    m.history.event = lambda *a, **k: logged.append(a[2])
+    m.notify = lambda *a, **k: logged.append("NOTIFY " + a[1])
+    try:
+        for _ in range(2):  # not steady yet: shown, not logged
+            st = {"faults": m.parse_srne_faults((20, 0, 0, 0))}
+            watch.update(st, {})
+        assert logged == [] and st["faults"][0]["code"] == 20
+        watch.update({"faults": m.parse_srne_faults((20, 0, 0, 0))}, {})
+        assert any("fault 20" in x for x in logged) and "NOTIFY Inverter fault 20" in logged
+        st = {"faults": None}  # a skipped read keeps the recorded set
+        watch.update(st, {})
+        assert st["faults"][0]["code"] == 20 and st["faults"][0]["since"]
+        logged.clear()
+        for _ in range(3):
+            watch.update({"faults": m.parse_srne_faults((30, 0, 0, 0))}, {})
+        assert any("cleared" in x for x in logged) and any("notice 30" in x for x in logged)
+        assert not any(x.startswith("NOTIFY") for x in logged)  # a low-battery notice is not a phone alert
+    finally:
+        m.history.event, m.notify = real_event, real_notify
+
+
 def test_forecast_and_day_zoom() -> None:
     import forecast
 

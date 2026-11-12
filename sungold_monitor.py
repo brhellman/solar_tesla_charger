@@ -115,6 +115,40 @@ SRNE_STATES = {
 }
 SRNE_CHARGE_STATES = {0: "not charging", 1: "quick charge", 2: "constant voltage", 3: "boost", 4: "float", 6: "Li activate"}
 
+# SRNE fault/alarm codes (manual section 7.1; 59 seen in the field), shown on the
+# inverter's screen and reported in registers 0x0204-0x0207.
+SRNE_FAULTS = {
+    1: "battery under-voltage alarm (setting 14)", 2: "battery discharge over-current (software)",
+    3: "battery disconnected", 4: "battery under-voltage: discharge stopped", 5: "battery over-current (hardware)",
+    6: "battery charge over-voltage", 7: "bus over-voltage (hardware)", 8: "bus over-voltage (software)",
+    9: "PV over-voltage", 10: "PV boost over-current (software)", 11: "PV boost over-current (hardware)",
+    12: "internal communication error", 13: "bypass overload", 14: "inverter overload", 15: "AC over-current (hardware)",
+    16: "internal PWM shutdown request", 17: "inverter output short circuit", 18: "bus soft start failed",
+    19: "PV charger over-temperature", 20: "inverter over-temperature", 21: "fan failure", 22: "EEPROM error",
+    23: "model number error", 24: "bus voltage imbalance", 25: "bus short circuit", 26: "inverter output fed back to the bypass",
+    28: "grid phase error", 29: "bus low voltage", 30: "battery charge below alarm level (setting 58)",
+    31: "battery charge below 5%", 32: "battery low: discharge stopped (setting 59)", 34: "CAN communication fault",
+    35: "parallel address error", 36: "balance current over-current", 37: "parallel current sharing error",
+    38: "parallel battery voltage mismatch", 39: "parallel AC source mismatch", 40: "parallel sync error",
+    41: "inverter DC voltage error", 42: "firmware version mismatch", 43: "parallel line contact error",
+    44: "serial number error", 45: "split-phase mode setting error", 56: "low insulation resistance",
+    57: "leakage current overload", 58: "battery BMS communication lost", 59: "battery BMS: charging disabled (full)",
+    60: "battery BMS under-temperature", 61: "battery BMS over-temperature", 62: "battery BMS over-current",
+    63: "battery BMS under-voltage", 64: "battery BMS over-voltage",
+}
+# Low-battery and full-battery notices: normal while the shed runs the battery
+# down (the grid takes over). Every other code is something really wrong.
+SRNE_INFO_FAULTS = frozenset({1, 4, 30, 31, 32, 59})
+
+
+def parse_srne_faults(regs: tuple[int, ...]) -> list[dict[str, Any]]:
+    """0x0204-0x0207 (up to 4 active codes, 0 = empty slot) -> [{code, text, serious}]."""
+    out: list[dict[str, Any]] = []
+    for code in regs:
+        if code and code not in (f["code"] for f in out):
+            out.append({"code": code, "text": SRNE_FAULTS.get(code, f"unknown code {code}"), "serious": code not in SRNE_INFO_FAULTS})
+    return out
+
 
 # ---------------------------------------------------------------- SRNE Modbus RTU
 
@@ -148,6 +182,8 @@ class SrneInverter:
         self.l2_supported = True
         self.l2_note = ""
         self.temps_retry_at = 0.0  # 0x0220.. temperatures; backed off 10 min when the firmware refuses them
+        self.faults_retry_at = 0.0  # 0x0204.. fault codes; same back-off (some firmware keeps this range for a debug tool)
+        self.faults_supported = True
 
     def open(self) -> None:
         import serial
@@ -218,7 +254,16 @@ class SrneInverter:
                 temps = self.read(0x0220, 3)
             except ModbusError:
                 self.temps_retry_at = time.monotonic() + 600
-        return parse_srne(a, machine, b, l2, self.pv2_supported, temps)
+        state = parse_srne(a, machine, b, l2, self.pv2_supported, temps)
+        state["faults"] = None  # None = not read this poll; [] = read, none active
+        if self.faults_supported and time.monotonic() >= self.faults_retry_at:
+            try:
+                state["faults"] = parse_srne_faults(self.read(0x0204, 4, retries=0))
+            except ModbusError as exc:
+                if "exception" in str(exc):
+                    self.faults_supported = False  # the firmware refuses the range: stop asking
+                self.faults_retry_at = time.monotonic() + 600
+        return state
 
 
 def _signed(value: int) -> int:
@@ -982,6 +1027,48 @@ def password_cli() -> bool:
     return False
 
 
+class FaultWatch:
+    """Logs inverter fault codes as events when they appear or clear, and sends
+    a notification for a serious one. A code has to hold for 3 reads (about
+    15 s) first, so one flickering at its threshold does not flood the log."""
+
+    STEADY = 3
+
+    def __init__(self) -> None:
+        self.known: dict[int, dict[str, Any]] = {}  # recorded as active
+        self.pending: tuple[int, ...] = ()
+        self.seen = 0
+        self.since: dict[int, float] = {}
+
+    def update(self, state: dict[str, Any], config: dict[str, Any]) -> None:
+        faults = state.get("faults")
+        if faults is None:  # not read this poll: keep showing the last recorded set
+            state["faults"] = [dict(f, since=self.since.get(c)) for c, f in self.known.items()] or None
+            return
+        codes = tuple(sorted(f["code"] for f in faults))
+        self.seen = self.seen + 1 if codes == self.pending else 1
+        self.pending = codes
+        if self.seen == self.STEADY and set(codes) != set(self.known):
+            now = time.time()
+            current = {f["code"]: f for f in faults}
+            for code, f in current.items():
+                if code in self.known:
+                    continue
+                self.since[code] = now
+                level = "fault" if f["serious"] else "notice"
+                history.event("reader", "fault", f"inverter {level} {code}: {f['text']}", {"code": code, "serious": f["serious"]})
+                print(f"inverter {level} {code}: {f['text']}", flush=True)
+                if f["serious"]:
+                    notify(config, f"Inverter fault {code}", f"The inverter reports fault {code}: {f['text']}.", key=f"fault{code}", min_gap=3600)
+            for code, f in self.known.items():
+                if code not in current:
+                    self.since.pop(code, None)
+                    history.event("reader", "fault", f"inverter code {code} cleared: {f['text']}", {"code": code, "cleared": True})
+                    print(f"inverter code {code} cleared", flush=True)
+            self.known = current
+        state["faults"] = [dict(f, since=self.since.get(f["code"])) for f in faults]
+
+
 def main() -> None:
     if password_cli():
         return
@@ -993,6 +1080,7 @@ def main() -> None:
     mqtt = Mqtt() if MQTT_ENABLED else None
     inv: Inverter | SrneInverter | None = None
     recorder = history.Recorder()
+    faults = FaultWatch()
     atexit.register(recorder.close)  # keep the partial 5-minute slot on SIGTERM
     forecast.start_background(load_config)  # hourly, in its own thread
     car_meter = meter.MeterThread(load_config)  # the PZEM-016 on the car circuit, if config names one
@@ -1076,6 +1164,7 @@ def main() -> None:
             state["port_setting"] = choice[0]
             state["protocol"] = protocol
             state.update(car_meter.snapshot())
+            faults.update(state, config)
             write_files(state)
             try:  # the history and MQTT must not count as inverter trouble (the port would be reopened)
                 recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Shed solar stats for the Omarchy bar: shed battery SOC + flow and PV watts,
+# plus a warning (and one desktop notification) when something is really wrong.
+# Only talks to the shed Pi while this laptop has an address on the shed
+# network; anywhere else it prints N/A without touching the network.
+#
+# Settings live in ~/.config/shed-solar/config (shell syntax), for example:
+#   PI=192.168.1.50        # the shed Pi's address
+#   PI_USER=pi             # SSH user on the Pi (key login, used once to mint a dashboard session)
+#   NET_PREFIX=192.168.1.  # this laptop is "on the shed network" when it has an address starting with this
+set -u
+
+DIR="$HOME/.config/shed-solar"
+PI="" PI_USER="pi" NET_PREFIX=""
+[[ -f $DIR/config ]] && . "$DIR/config"
+BASE="https://$PI:8443/api"
+TOKEN="$DIR/session"          # dashboard session cookie (valid a year), minted on the Pi over SSH
+BACKOFF="$DIR/backoff-until"  # after a failure, stay quiet until this epoch
+ALERTED="$DIR/alerted"        # the warnings last notified, so each one pops up once
+PENDING="$DIR/pending"        # warnings seen on the previous run; must repeat before they pop up
+LASTPOP="$DIR/lastpop"        # "<epoch> <key>" of the last pop-up, so a flapping warning stays quiet
+FAILS="$DIR/fails"            # consecutive runs the Pi did not answer
+DOWN_AFTER=3                  # failed runs in a row (30 s apart, each with a retry) = ~60 s before "Pi down" pops up
+
+[[ -n $PI && -n $NET_PREFIX ]] || { printf '{"text":"Shed N/A","tooltip":"Shed solar: set PI and NET_PREFIX in %s/config"}\n' "$DIR"; exit 0; }
+
+na() {  # off the shed network: forget any half-seen trouble so coming back starts clean
+  rm -f "$FAILS" "$PENDING" "$BACKOFF" 2>/dev/null
+  printf '{"text":"Shed N/A","tooltip":"Shed solar: %s"}\n' "$1"; exit 0
+}
+
+ip -4 -o addr show 2>/dev/null | grep -qF " inet $NET_PREFIX" || na "not on the shed network (${NET_PREFIX}x)"
+
+mkdir -p "$DIR" && chmod 700 "$DIR"
+now=$(date +%s)
+
+notify() {  # one desktop notification per new set of warnings, only once it has held for two runs
+  local msg=$1 key prev last_t last_k
+  key=$(sed 's/[0-9]\+/N/g' <<<"$msg")   # "No data for 5 min" and "... 6 min" are the same warning
+  prev=$(cat "$PENDING" 2>/dev/null)
+  printf '%s' "$key" > "$PENDING"
+  [[ $key == "$prev" ]] || return          # new or changed: wait for the next run to confirm it
+  [[ $key == "$(cat "$ALERTED" 2>/dev/null)" ]] && return
+  printf '%s' "$key" > "$ALERTED"
+  [[ -n $key ]] || return
+  { read -r last_t last_k < "$LASTPOP"; } 2>/dev/null
+  [[ $key == "${last_k-}" ]] && (( now - ${last_t:-0} < 1800 )) && return   # same thing popped <30 min ago
+  printf '%s %s' "$now" "$key" > "$LASTPOP"
+  notify-send -u critical -a "Shed solar" "Shed solar: something is wrong" "$msg" 2>/dev/null
+}
+
+down() {  # the Pi does not answer while we are on its network: a warning only if it keeps up
+  local n=$(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$FAILS"
+  if (( n < DOWN_AFTER )); then           # likely a network switch settling: retry next run, stay quiet
+    rm -f "$BACKOFF"                      # no backoff yet: try again on the very next run
+    printf '{"text":"Shed …","tooltip":"Shed solar: %s\\nRetrying (%d of %d) before calling it down."}\n' "$1" "$n" "$DOWN_AFTER"
+    exit 0
+  fi
+  echo $(( now + ${2:-120} )) > "$BACKOFF"
+  printf '%s' "Shed Pi not answering" > "$PENDING"   # already confirmed by the failure streak
+  notify "Shed Pi not answering"
+  printf '{"text":"Shed 󰀦 Pi down","tooltip":"Shed solar: %s\\nOn the shed network but the Pi does not answer. Retrying in a couple of minutes."}\n' "$1"
+  exit 0
+}
+
+if [[ -f $BACKOFF ]] && (( now < $(cat "$BACKOFF" 2>/dev/null || echo 0) )); then
+  if (( $(cat "$FAILS" 2>/dev/null || echo 0) < DOWN_AFTER )); then
+    printf '{"text":"Shed …","tooltip":"Shed solar: the Pi did not answer, retrying shortly"}\n'
+  else
+    printf '{"text":"Shed 󰀦 Pi down","tooltip":"Shed solar: the Pi did not answer, retrying shortly"}\n'
+  fi
+  exit 0
+fi
+
+mint() {
+  local t
+  t=$(ssh -o BatchMode=yes -o ConnectTimeout=4 "$PI_USER@$PI" \
+      'cd ~/solar_tesla_charger && python3 -c "import common; print(common.make_session())"' 2>/dev/null) || return 1
+  [[ $t =~ ^[0-9]+\.[A-Za-z0-9_=-]+$ ]] || return 1
+  (umask 077; printf '%s' "$t" > "$TOKEN")
+}
+
+[[ -s $TOKEN ]] || mint || down "could not get a login over SSH" 600
+
+get() {  # get <endpoint> <var>: one quick retry, since a fresh network often drops the first try
+  _get "$@" && return 0
+  sleep 3
+  _get "$@"
+}
+
+_get() {
+  local out code
+  out=$(curl -sk --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
+  code=${out##*$'\n'}
+  if [[ $code == 401 ]]; then
+    mint || return 2
+    out=$(curl -sk --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
+    code=${out##*$'\n'}
+  fi
+  [[ $code == 200 ]] || return 1
+  printf -v "$2" '%s' "${out%$'\n'*}"
+}
+
+state="" status=""
+get state state || down "no answer from the dashboard"
+get status status || status='{}'
+rm -f "$BACKOFF" "$FAILS"
+
+result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$status" '
+  def kw: if . >= 1000 then "\((. / 100 | round) / 10) kW" else "\(round) W" end;
+  ($s.battery_soc // null) as $soc
+  | ($s.pv_watts // 0) as $pv
+  | ($s.battery_volts // 0) as $v
+  | (($s.charge_watts // 0) - ($s.battery_discharge_amps // 0) * $v) as $bw
+  | (if $bw > 30 then "charging" elif $bw < -30 then "discharging" else "idle" end) as $bst
+  | ($now - ($s.time_epoch // 0)) as $age
+  | ($now - ($st.time_epoch // 0)) as $stage
+  | ([($st.car_watts // 0), ($st.car_meter_watts // 0)] | max) as $carw
+  | ((($st.charging // false) or $carw > 300) and (($st.other_circuit // "") == "")) as $carOnShed
+  # Only things that are really wrong. Shed load draining the battery and the
+  # shed using the grid are fine; the car on the grid is not.
+  | [
+      (if $carOnShed and ($s.grid_active // false) and ($age < 300) and (($st.fast // false) | not)
+       then "CAR IS CHARGING WHILE THE INVERTER USES THE GRID" else empty end),
+      (if $s.inverter_mode == "F" then "Inverter reports a FAULT" else empty end),
+      (if $age > 300 then "No inverter data for \($age / 60 | floor) min" else empty end),
+      (if ($st | length) == 0 then "Charger status unavailable"
+       elif $stage > 300 then "Charger not running (last seen \($stage / 60 | floor) min ago)" else empty end),
+      (if $carOnShed and (($st.car // "") | startswith("zero offline"))
+       then "Car Pi offline while the car charges: it cannot be stopped" else empty end),
+      (if $age < 300 and $v > 0 and $v < 47 then "Shed battery at \($v * 10 | round / 10) V (below 47 V)" else empty end),
+      (if $age < 300 then ($s.faults // [])[] | select(.serious) | "Inverter FAULT \(.code): \(.text)" else empty end)
+    ] as $warn
+  | (if $age < 300 then [($s.faults // [])[] | select(.serious | not) | "Inverter notice \(.code): \(.text)"] else [] end) as $notes
+  | (if $soc == null then "󰂑"
+     elif $bst == "charging" then "󰂄"
+     else ["󰂎","󰁺","󰁻","󰁼","󰁽","󰁾","󰁿","󰂀","󰂁","󰂂","󰁹"][($soc / 10 | floor)] end) as $icon
+  | {
+      text: ("Shed \(if ($warn | length) > 0 then "󰀦 " else "" end)\($icon) \(if $soc == null then "?" else "\($soc | round)%" end) \(if $bst == "charging" then "+" elif $bst == "discharging" then "−" else "±" end)\(if $bst == "idle" then "0 W" else $bw | fabs | kw end)  󰖙 \($pv | kw)\(if $age > 120 then " ?" else "" end)"),
+      tooltip: ((if ($warn | length) > 0 then ($warn | map("⚠ " + .)) + [""] else [] end) + [
+        "Shed battery: \(if $soc == null then "unknown" else "\($soc | round)%" end), \($bst)\(if $bst != "idle" then " \($bw | fabs | kw)" else "" end)",
+        "Battery voltage: \($v * 10 | round / 10) V",
+        "Solar: \($pv | kw)",
+        "Shed load: \(($s.load_watts // 0) | kw)",
+        (if $s.grid_active then "Grid: in use (\(($s.grid_import_watts // 0) | kw))" else "Grid: not used" end),
+        (if ($st.charging // false) then "Car: charging \($st.amps // 0) A" else empty end),
+        ($notes[]),
+        (if $age > 120 then "Data is \($age / 60 | floor) min old (inverter quiet)" else empty end)
+      ] | join("\n")),
+      class: (if $bst == "charging" then "active" else "" end),
+      alert: ($warn | join("; "))
+    }' 2>/dev/null) || down "unexpected answer"
+
+notify "$(jq -r '.alert' <<<"$result")"
+jq -c 'del(.alert)' <<<"$result"

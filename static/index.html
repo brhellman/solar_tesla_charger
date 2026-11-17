@@ -653,6 +653,7 @@ function headline(st, chargerStale) {
   if (tag === 'hard') return (st.charging ? 'Stopping: ' : 'Holding off: ') + r.replace(/^(HARD STOP|holding off): /, '') + since;
   if (tag === 'car') return ((st.cars || []).length > 1 ? esc(st.car_name || 'Car') : 'Car') + ' ' + carWords(st) + since;
   if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + since;
+  if (tag === 'floor') return (st.charging ? 'Stopping: ' : 'Waiting: ') + 'shed battery below its floor, the sun refills it first' + (st.battery_soc != null ? ' <small>now ' + Math.round(st.battery_soc) + ' %</small>' : '') + since;
   if (tag === 'cooldown') return (st.charging ? 'Would stop, waiting out the cooldown' : 'Enough sun, waiting out the start/stop cooldown') + since;
   if (tag === 'dip') return 'Cloud: riding it out on the battery at ' + (st.amps || 0) + ' A <small>' + esc(r.split(' | ').pop()) + '</small>' + since;
   if (tag === 'stop') return 'Stopping: not enough sun (below ' + Math.round(st.keep_watts || 0) + ' W)';

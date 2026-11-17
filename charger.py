@@ -766,6 +766,18 @@ def budget(
     return pv_surplus, assist, ok, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
 
 
+def below_floor(plant: Plant, state: ControllerState, settings: dict[str, Any]) -> str:
+    """The battery floor the shed is under, as words ("40%"), or "" when above it. Drain mode only
+    has the hard floor, and the bonus tier its own; neither is checked here."""
+    if state.bonus or settings["battery_mode"] == "drain":
+        return ""
+    if plant.battery_soc is not None:
+        return f"{settings['battery_min_soc']}%" if plant.battery_soc < settings["battery_min_soc"] else ""
+    if plant.battery_volts is not None:
+        return f"{settings['battery_min_volts']} V" if plant.battery_volts < settings["battery_min_volts"] else ""
+    return ""
+
+
 def decide(
     plant: Plant | None,
     state: ControllerState,
@@ -804,6 +816,14 @@ def decide(
     min_amps, max_amps = int(settings["min_amps"]), int(settings["max_amps"])
 
     pv_surplus, assist, ok, reason = budget(plant, state, config, settings, now)
+    floor = below_floor(plant, state, settings)
+    if floor:
+        # The floor is a hard line: the shed battery is kept for other uses, so below it the sun
+        # refills the battery first and the car gets nothing, not even spare solar.
+        history.clear()
+        if state.charging:
+            return Decision("stop", 0, 0, reason + f" | shed battery below {floor}, the sun refills it first", "floor")
+        return Decision("hold", 0, 0, reason + f" | shed battery below {floor}, the sun refills it first", "floor")
     available = pv_surplus + assist
     # In sun_only and in the bonus tier the amps follow the sun; the battery only keeps a session alive.
     basis = pv_surplus if settings["battery_mode"] == "sun_only" or state.bonus else available

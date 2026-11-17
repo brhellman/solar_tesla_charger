@@ -406,6 +406,22 @@ def test_new_normal_limit_goes_out_now() -> None:
     assert st.car_limit_wanted == 80
 
 
+def test_no_car_below_the_battery_floor() -> None:
+    """Below the floor (reserve or sun_only) spare solar refills the shed battery; the car gets none."""
+    for mode in ("reserve", "sun_only"):
+        cfg = settings(battery_mode=mode, battery_min_soc=40)
+        sunny = plant(0, 0, soc=29, pv=IDLE + OTHER + 3000)
+        d = decide(state(car_soc=50, car_ready=True), sunny, cfg)
+        assert d.action == "hold" and d.tag == "floor", (mode, d)
+        d = decide(state(car_soc=50, car_ready=True, charging=True, amps=5, last_start_stop=NOON - 10), sunny, cfg)
+        assert d.action == "stop" and d.tag == "floor", (mode, d)  # at once, no cooldown or cloud grace
+        d = decide(state(car_soc=50, car_ready=True), plant(0, 0, soc=40, pv=IDLE + OTHER + 3000), cfg)
+        assert d.action == "start", (mode, d)
+    # Drain mode only has the hard floor.
+    d = decide(state(car_soc=50, car_ready=True), plant(0, 0, soc=29, pv=IDLE + OTHER + 3000), settings(battery_mode="drain"))
+    assert d.action == "start", d
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

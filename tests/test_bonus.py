@@ -417,6 +417,15 @@ def test_no_car_below_the_battery_floor() -> None:
         assert d.action == "stop" and d.tag == "floor", (mode, d)  # at once, no cooldown or cloud grace
         d = decide(state(car_soc=50, car_ready=True), plant(0, 0, soc=40, pv=IDLE + OTHER + 3000), cfg)
         assert d.action == "start", (mode, d)
+    # Start at 40%, but a running session may ride the battery down to the stop SOC.
+    cfg = settings(battery_mode="reserve", battery_min_soc=40, battery_stop_soc=20)
+    charging = dict(car_soc=50, car_ready=True, charging=True, amps=5, last_start_stop=NOON - 10)
+    assert decide(state(car_soc=50, car_ready=True), plant(0, 0, soc=30, pv=IDLE + OTHER + 3000), cfg).tag == "floor"
+    d = decide(state(**charging), plant(5, 0, soc=25, pv=IDLE + OTHER + 5 * WPA), cfg)
+    assert d.action != "stop" and d.tag != "floor", d
+    d = decide(state(**charging), plant(5, 0, soc=19, pv=IDLE + OTHER + 5 * WPA), cfg)
+    assert d.action == "stop" and d.tag == "floor" and "below 20%" in d.reason, d
+    assert settings(battery_min_soc=30, battery_stop_soc=35)["battery_stop_soc"] == 30  # never above the start floor
     # Drain mode only has the hard floor.
     d = decide(state(car_soc=50, car_ready=True), plant(0, 0, soc=29, pv=IDLE + OTHER + 3000), settings(battery_mode="drain"))
     assert d.action == "start", d

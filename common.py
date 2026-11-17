@@ -149,7 +149,7 @@ def ssh_target(host: str) -> str:
 
 BATTERY_MODES = {
     "sun_only": "Battery only bridges clouds while the sun is up",
-    "reserve": "Battery may run the car any time, down to the minimum SOC",
+    "reserve": "Battery may run the car any time: starts at the minimum SOC, keeps going down to the stop SOC",
     "drain": "Battery may run the car any time, down to the hard safety floor",
 }
 
@@ -157,7 +157,8 @@ BATTERY_MODES = {
 # Safety limits (grid stop, hard battery floor, circuit amps) are not here on
 # purpose. They live only in config.json.
 NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
-    "battery_min_soc": (40, 10, 100, "Battery minimum SOC for car use (%)"),
+    "battery_min_soc": (40, 10, 100, "Battery SOC needed to start the car (%)"),
+    "battery_stop_soc": (40, 10, 100, "Once charging, the car may run the battery down to (%)"),
     "car_limit_normal": (70, 50, 100, "Car charge limit, normal (%)"),
     "battery_min_volts": (51.0, 48.0, 56.0, "Battery minimum volts when SOC is unknown (V)"),
     "battery_assist_watts": (400, 0, 8000, "Most the battery may add for the car (W)"),
@@ -276,6 +277,8 @@ def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str,
         if not low <= value <= high:
             raise ValueError(f"{key} must be between {low:g} and {high:g}")
         clean[key] = int(value) if float(default).is_integer() else value
+    # Keep-going floor at or below the start floor (a raised start floor pulls it up with it).
+    clean["battery_stop_soc"] = min(clean["battery_stop_soc"], clean["battery_min_soc"])
     circuit = int(config["tesla"]["circuit_max_amps"])
     clean["max_amps"] = min(clean["max_amps"], circuit)
     if clean["min_amps"] > clean["max_amps"]:

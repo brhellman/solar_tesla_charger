@@ -755,8 +755,9 @@ def budget(
     if mode == "drain":
         ok, why = True, "above hard floor"
     elif soc is not None:
-        ok = soc >= settings["battery_min_soc"]
-        why = f"SOC {soc:.0f}% {'>=' if ok else '<'} {settings['battery_min_soc']}%"
+        floor = floor_soc(state, settings)
+        ok = soc >= floor
+        why = f"SOC {soc:.0f}% {'>=' if ok else '<'} {floor}%" + (" (charging)" if state.charging else "")
     else:
         ok = volts >= settings["battery_min_volts"]
         why = f"{volts:.1f} V {'>=' if ok else '<'} {settings['battery_min_volts']} V"
@@ -766,13 +767,21 @@ def budget(
     return pv_surplus, assist, ok, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
 
 
+def floor_soc(state: ControllerState, settings: dict[str, Any]) -> int:
+    """The shed battery SOC the car must not take it below: battery_min_soc to start,
+    battery_stop_soc (lower) once a session is running, so it can ride the battery down."""
+    start = int(settings["battery_min_soc"])
+    return min(start, int(settings.get("battery_stop_soc", start))) if state.charging else start
+
+
 def below_floor(plant: Plant, state: ControllerState, settings: dict[str, Any]) -> str:
     """The battery floor the shed is under, as words ("40%"), or "" when above it. Drain mode only
     has the hard floor, and the bonus tier its own; neither is checked here."""
     if state.bonus or settings["battery_mode"] == "drain":
         return ""
     if plant.battery_soc is not None:
-        return f"{settings['battery_min_soc']}%" if plant.battery_soc < settings["battery_min_soc"] else ""
+        floor = floor_soc(state, settings)
+        return f"{floor}%" if plant.battery_soc < floor else ""
     if plant.battery_volts is not None:
         return f"{settings['battery_min_volts']} V" if plant.battery_volts < settings["battery_min_volts"] else ""
     return ""

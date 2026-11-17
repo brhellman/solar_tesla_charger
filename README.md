@@ -75,7 +75,7 @@ Being on the same Wi-Fi as the car doesn't make a cloud backend local, because T
 | Mode | Battery is used for the car |
 |---|---|
 | `sun_only` (default) | Only while PV is above "sun is up" watts. It bridges clouds; the amps follow the PV surplus. A session starts only on real PV surplus. |
-| `reserve` | Any time, including at night, down to "battery minimum SOC". |
+| `reserve` | Any time, including at night. Starts only at or above "battery SOC needed to start", then may run the battery down to "once charging, down to" (set it lower for a gap, e.g. start at 40 %, stop at 20 %). |
 | `drain` | Any time, down to the hard safety floor. |
 
 Every policy number can be changed on the dashboard: minimum SOC, battery assist watts, start and keep thresholds, amps, cooldowns and smoothing. So can the car connection (backend, VIN, token, Bluetooth host), the inverter port, the site and hardware numbers, and the safety limits. Each value is range-checked before it is saved, and tokens are never shown back on the page. To charge the car at night, pick `reserve` or `drain` and set battery assist above about 800 W: 600 W for the car at 5 A plus the shed's own draw.

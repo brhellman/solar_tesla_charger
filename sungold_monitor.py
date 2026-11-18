@@ -534,12 +534,20 @@ def find_port(protocol: str = "srne", avoid: str | None = None) -> str | None:
     RS485 link) is taken last, so the inverter's own converter wins when both are plugged in."""
     order = ("/dev/ttyUSB", "/dev/ttyACM") if protocol == "srne" else ("/dev/hidraw", "/dev/ttyUSB", "/dev/ttyACM")
     skip = os.path.realpath(avoid) if avoid else None
-    ports = [p for p in list_ports() if not skip or os.path.realpath(p) != skip]
-    ports.sort(key=lambda p: "FTDI" in p.upper())
+    ports = list_ports()
+    # Kernel names (ttyUSB0/1) swap between boots, so judge each device by its stable by-id name.
+    ftdi = {os.path.realpath(p) for p in ports if p.startswith("/dev/serial/by-id/") and "FTDI" in p.upper()}
+    by_id = {os.path.realpath(p): p for p in ports if p.startswith("/dev/serial/by-id/")}
+    devices = []
+    for p in ports:
+        real = os.path.realpath(p)
+        if real != skip and real not in devices:
+            devices.append(real)
+    devices.sort(key=lambda real: real in ftdi)
     for prefix in order:
-        for port in ports:
-            if port.startswith(prefix):
-                return port
+        for real in devices:
+            if real.startswith(prefix):
+                return by_id.get(real, real)
     return None
 
 

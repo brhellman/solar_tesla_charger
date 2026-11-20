@@ -5,9 +5,10 @@ Omarchy bar, and pops up a desktop notification when something is really wrong
 (car charging from the grid, inverter fault, charger stopped, Pi not answering).
 
 It stays quiet through network switches: each request retries once, "Pi down"
-needs three failed runs in a row (~60 s at a 30 s interval), other warnings must
-show on two runs in a row, and a warning that clears and comes back within
-30 minutes does not pop up again.
+needs 60 s without an answer, other warnings must keep showing for 30 s, and a
+warning that clears and comes back within 30 minutes does not pop up again.
+Those times are in seconds, so the refresh `interval` below can be anything;
+the Pi has new readings about every 5 s.
 
 ## Install
 
@@ -26,7 +27,7 @@ session) plus `curl` and `jq`. Add it to the bar in `~/.config/omarchy/shell.jso
       "id": "shed-solar",
       "type": "command",
       "exec": "~/.config/omarchy/bar/scripts/shed-solar",
-      "interval": 30,
+      "interval": 5,
       "tooltip": "Shed solar",
       "onClick": "xdg-open https://192.168.1.50:8443"
     }

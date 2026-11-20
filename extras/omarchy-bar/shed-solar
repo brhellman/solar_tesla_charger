@@ -17,10 +17,12 @@ BASE="https://$PI:8443/api"
 TOKEN="$DIR/session"          # dashboard session cookie (valid a year), minted on the Pi over SSH
 BACKOFF="$DIR/backoff-until"  # after a failure, stay quiet until this epoch
 ALERTED="$DIR/alerted"        # the warnings last notified, so each one pops up once
-PENDING="$DIR/pending"        # warnings seen on the previous run; must repeat before they pop up
+PENDING="$DIR/pending"        # "<epoch> <key>": the warnings now showing and since when; they must hold before they pop up
 LASTPOP="$DIR/lastpop"        # "<epoch> <key>" of the last pop-up, so a flapping warning stays quiet
-FAILS="$DIR/fails"            # consecutive runs the Pi did not answer
-DOWN_AFTER=3                  # failed runs in a row (30 s apart, each with a retry) = ~60 s before "Pi down" pops up
+FAILS="$DIR/fails"            # epoch of the first run in a row the Pi did not answer
+DOWN_AFTER=60                 # seconds without an answer before "Pi down" pops up
+HOLD=30                       # seconds a warning must keep showing before it pops up
+# Both are in seconds, not runs, so the bar's refresh interval can be changed freely.
 
 [[ -n $PI && -n $NET_PREFIX ]] || { printf '{"text":"Shed N/A","tooltip":"Shed solar: set PI and NET_PREFIX in %s/config"}\n' "$DIR"; exit 0; }
 
@@ -34,12 +36,14 @@ ip -4 -o addr show 2>/dev/null | grep -qF " inet $NET_PREFIX" || na "not on the 
 mkdir -p "$DIR" && chmod 700 "$DIR"
 now=$(date +%s)
 
-notify() {  # one desktop notification per new set of warnings, only once it has held for two runs
-  local msg=$1 key prev last_t last_k
+notify() {  # one desktop notification per new set of warnings, only once it has held for HOLD seconds
+  local msg=$1 key p_t="" p_k="" last_t last_k
   key=$(sed 's/[0-9]\+/N/g' <<<"$msg")   # "No data for 5 min" and "... 6 min" are the same warning
-  prev=$(cat "$PENDING" 2>/dev/null)
-  printf '%s' "$key" > "$PENDING"
-  [[ $key == "$prev" ]] || return          # new or changed: wait for the next run to confirm it
+  { read -r p_t p_k < "$PENDING"; } 2>/dev/null
+  if [[ $key != "$p_k" || ! $p_t =~ ^[0-9]+$ ]]; then   # new or changed: start the clock
+    printf '%s %s' "$now" "$key" > "$PENDING"; return
+  fi
+  (( now - p_t >= HOLD )) || return        # not held long enough yet
   [[ $key == "$(cat "$ALERTED" 2>/dev/null)" ]] && return
   printf '%s' "$key" > "$ALERTED"
   [[ -n $key ]] || return
@@ -49,23 +53,29 @@ notify() {  # one desktop notification per new set of warnings, only once it has
   notify-send -u critical -a "Shed solar" "Shed solar: something is wrong" "$msg" 2>/dev/null
 }
 
+failing_since() {  # epoch of the first failed run of the current streak, 0 if none
+  local t; t=$(cat "$FAILS" 2>/dev/null)
+  [[ $t =~ ^[0-9]{9,}$ ]] && echo "$t" || echo 0
+}
+
 down() {  # the Pi does not answer while we are on its network: a warning only if it keeps up
-  local n=$(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 ))
-  echo "$n" > "$FAILS"
-  if (( n < DOWN_AFTER )); then           # likely a network switch settling: retry next run, stay quiet
-    rm -f "$BACKOFF"                      # no backoff yet: try again on the very next run
-    printf '{"text":"Shed …","tooltip":"Shed solar: %s\\nRetrying (%d of %d) before calling it down."}\n' "$1" "$n" "$DOWN_AFTER"
+  local first; first=$(failing_since)
+  (( first )) || first=$now
+  echo "$first" > "$FAILS"
+  if (( now - first < DOWN_AFTER )); then  # likely a network switch settling: retry next run, stay quiet
+    rm -f "$BACKOFF"                       # no backoff yet: try again on the very next run
+    printf '{"text":"Shed …","tooltip":"Shed solar: %s\\nRetrying for %d s more before calling it down."}\n' "$1" $(( DOWN_AFTER - (now - first) ))
     exit 0
   fi
   echo $(( now + ${2:-120} )) > "$BACKOFF"
-  printf '%s' "Shed Pi not answering" > "$PENDING"   # already confirmed by the failure streak
+  printf '%s %s' $(( now - HOLD )) "Shed Pi not answering" > "$PENDING"   # already confirmed by the failure streak
   notify "Shed Pi not answering"
   printf '{"text":"Shed 󰀦 Pi down","tooltip":"Shed solar: %s\\nOn the shed network but the Pi does not answer. Retrying in a couple of minutes."}\n' "$1"
   exit 0
 }
 
 if [[ -f $BACKOFF ]] && (( now < $(cat "$BACKOFF" 2>/dev/null || echo 0) )); then
-  if (( $(cat "$FAILS" 2>/dev/null || echo 0) < DOWN_AFTER )); then
+  if (( now - $(failing_since) < DOWN_AFTER )); then
     printf '{"text":"Shed …","tooltip":"Shed solar: the Pi did not answer, retrying shortly"}\n'
   else
     printf '{"text":"Shed 󰀦 Pi down","tooltip":"Shed solar: the Pi did not answer, retrying shortly"}\n'
@@ -146,7 +156,9 @@ result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$statu
         (if $s.grid_active then "Grid: in use (\(($s.grid_import_watts // 0) | kw))" else "Grid: not used" end),
         (if ($st.charging // false) then "Car: charging \($st.amps // 0) A" else empty end),
         ($notes[]),
-        (if $age > 120 then "Data is \($age / 60 | floor) min old (inverter quiet)" else empty end)
+        (if $age > 120 then "Data is \($age / 60 | floor) min old (inverter quiet)" else empty end),
+        "",
+        "Updated \($now | strflocaltime("%-I:%M:%S %p"))"
       ] | join("\n")),
       class: (if $bst == "charging" then "active" else "" end),
       alert: ($warn | join("; "))

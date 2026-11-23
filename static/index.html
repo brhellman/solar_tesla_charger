@@ -154,7 +154,7 @@
   .flow .shd { stroke: #4c8dff; } .flow .carn { stroke: #c08cff; } .flow .inv { stroke: rgba(255,255,255,0.35); }
   .flow .dash.sun { stroke: var(--gold); } .flow .dash.bat { stroke: var(--green-bright); } .flow .dash.grd { stroke: var(--red); }
   .flow .dash.shd { stroke: #4c8dff; } .flow .dash.carn { stroke: #c08cff; }
-  /* The sun: rays turn slowly while it shines, it smiles with the output, and sleeps at night. */
+  /* The sun: rays turn slowly while it shines, it wears sunglasses and smiles with the output, and sleeps at night. */
   /* Car paint: the drawing is shared (svg use), so the colors travel in as custom properties that
      the drawing's inline styles read; stylesheet selectors do not reach into a use copy. */
   .flow .car { --cb: #1b1c20; --cs: #3a3c44; --cr: #4d5059; --cm: #2a2c33; --ch: #3f424a; --cc: #2c2e35; }
@@ -188,7 +188,8 @@
       <path d="M16 1.5v4M16 26.5v4M1.5 16h4M26.5 16h4M5.7 5.7l2.9 2.9M23.4 23.4l2.9 2.9M5.7 26.3l2.9-2.9M23.4 8.6l2.9-2.9"/>
     </g>
     <circle cx="16" cy="16" r="8.2" fill="#d4a017" stroke="#f0d78c" stroke-width="1.2"/>
-    <circle cx="13" cy="14.5" r="1.1" fill="#2b1d05"/><circle cx="19" cy="14.5" r="1.1" fill="#2b1d05"/>
+    <path d="M11 12.6h4.4v1.6a2.2 2.2 0 0 1-4.4 0zM16.6 12.6h4.4v1.6a2.2 2.2 0 0 1-4.4 0z" fill="#15110a"/>
+    <path d="M15.4 13.2h1.2M11 13.1l-2.5-.4M21 13.1l2.5-.4" fill="none" stroke="#15110a" stroke-width="0.9" stroke-linecap="round"/>
     <path d="M12.2 18q3.8 3.6 7.6 0" fill="none" stroke="#2b1d05" stroke-width="1.3" stroke-linecap="round"/>
   </symbol>
   <symbol id="i-panel" viewBox="0 0 36 26">
@@ -238,7 +239,12 @@
             <path d="M180 2v6M180 52v6M152 30h6M202 30h6M160.2 10.2l4.2 4.2M195.6 45.6l4.2 4.2M160.2 49.8l4.2-4.2M195.6 14.4l4.2-4.2"/>
           </g>
           <circle class="body" cx="180" cy="30" r="19" fill="var(--gold)" stroke="var(--gold-soft)" stroke-width="2"/>
-          <g class="eyes-open" fill="#2b1d05"><circle cx="173" cy="27" r="2"/><circle cx="187" cy="27" r="2"/></g>
+          <!-- awake: sunglasses (they come off when it sleeps) -->
+          <g class="eyes-open shades">
+            <path d="M167 22.5h11v4a4.5 4.5 0 0 1-4.5 4.5h-2a4.5 4.5 0 0 1-4.5-4.5zM182 22.5h11v4a4.5 4.5 0 0 1-4.5 4.5h-2a4.5 4.5 0 0 1-4.5-4.5z" fill="#15110a" stroke="#15110a" stroke-width="1" stroke-linejoin="round"/>
+            <path d="M178 24h4M167 23.5l-4.6-1M193 23.5l4.6-1" fill="none" stroke="#15110a" stroke-width="1.6" stroke-linecap="round"/>
+            <path d="M169.3 27.2l2.8-2.8M184.3 27.2l2.8-2.8" fill="none" stroke="#fff" stroke-opacity="0.65" stroke-width="1" stroke-linecap="round"/>
+          </g>
           <path class="eyes-shut" d="M170.5 27.5q2.5 2.5 5 0M184.5 27.5q2.5 2.5 5 0" fill="none" stroke="#2b1d05" stroke-width="1.8" stroke-linecap="round"/>
           <path class="smile-big" d="M171 33q9 9 18 0" fill="none" stroke="#2b1d05" stroke-width="2" stroke-linecap="round"/>
           <path class="smile-small" d="M173.5 34.5q6.5 4 13 0" fill="none" stroke="#2b1d05" stroke-width="2" stroke-linecap="round"/>

@@ -124,6 +124,54 @@ def test_old_unplugged_note_does_not_end_a_new_fast_charge() -> None:
     charger.FAST_PATH.unlink()
 
 
+def test_request_max_is_not_the_plug() -> None:
+    """2026-11-27: a stopped car reported no pilot, its chargeCurrentRequestMax (32 A, from the last
+    charger it used) was taken as the plug's limit, and the car was called 'on another circuit'."""
+    c = controller()
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c.tesla._run = lambda *a: (0, '{"chargeState": {"chargingState": {"Stopped": {}}, "chargerPilotCurrent": 0,'
+                                   ' "chargeCurrentRequestMax": 32, "chargeCurrentRequest": 32, "batteryLevel": 16,'
+                                   ' "chargeLimitSoc": 70}}', "")
+    c._apply_snapshot(c.tesla.snapshot(), NOON)
+    assert not c.state.other_circuit and c.state.car_max_amps == 0, (c.state.other_circuit, c.state.car_max_amps)
+
+
+def test_back_in_range_forgets_the_old_plug() -> None:
+    c = controller(other_circuit="its plug allows 32 A, the shed circuit 12 A", car_max_amps=32,
+                   car_note="away: no Bluetooth contact")
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Stopped", amps=0, volts=0, pilot=12), NOON)
+    assert not c.state.other_circuit and c.state.car_max_amps == 12, (c.state.other_circuit, c.state.car_max_amps)
+
+
+def test_stale_other_circuit_does_not_end_a_new_fast_charge() -> None:
+    """2026-11-27 12:18: the car came home, was plugged in at the shed and fast charge was pressed;
+    a flag from a reading hours earlier ended it at once. Wait for a reading after the button."""
+    c = controller(car_max_amps=32, other_circuit="its plug allows 32 A, the shed circuit 12 A",
+                   car_note="stopped, 16% of 70%", car_soc_time=NOON - 600)
+    c.reader.read = lambda: (plant(0, 0, soc=48, pv=0), "")
+    charger.FAST_PATH.write_text("fast\n")
+    os.utime(charger.FAST_PATH, (NOON - 10, NOON - 10))
+    assert c.fast_charge(NOON) and charger.FAST_PATH.exists() and c.state.fast and not c.sent, c.sent
+    # The car answers: on the shed plug after all, so the fast charge starts at the shed's amps.
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=12), NOON + 5)
+    assert not c.state.other_circuit and c.fast_charge(NOON + 6) and c.sent == [("start", 12)], c.sent
+    charger.FAST_PATH.unlink()
+
+
+def test_shed_pilot_undoes_a_plug_flag_but_not_a_panel_one() -> None:
+    c = controller(other_circuit="its plug allows 32 A, the shed circuit 12 A")
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=12), NOON)
+    assert not c.state.other_circuit
+    # The shed panel did not carry its draw: a stopped car's pilot does not undo that.
+    c = controller(other_circuit="the shed panel does not show its 1200 W")
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=12), NOON)
+    assert c.state.other_circuit
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

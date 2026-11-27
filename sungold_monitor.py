@@ -1049,7 +1049,7 @@ class Handler(BaseHTTPRequestHandler):
                         PAUSE_PATH.unlink(missing_ok=True)
                     CHECK_CAR_PATH.touch()  # wake the car and read what its plug allows
                     if not was:
-                        history.event("dashboard", "service", f"fast charge from the dashboard, {label}", floor=floor)
+                        history.event("dashboard", "service", f"fast charge from the dashboard, {label}", {"floor": floor})
                 else:
                     FAST_PATH.unlink(missing_ok=True)
                     if was:

@@ -638,7 +638,9 @@ class Tesla:
             "request_amps": charge.get("charge_current_request") or 0,
             "actual_amps": charge.get("charger_actual_current") or 0,
             "volts": charge.get("charger_voltage") or 0,
-            "max_amps": charge.get("charger_pilot_current") or charge.get("charge_current_request_max") or 0,
+            # The pilot only: what the plug the car is on allows. charge_current_request_max is the car's own
+            # ceiling, left over from the last charger it used, and says nothing about this plug (2026-11-27).
+            "max_amps": charge.get("charger_pilot_current") or 0,
             "soc": charge.get("battery_level"),
             "limit": charge.get("charge_limit_soc"),
             "latitude": drive.get("latitude"),
@@ -664,7 +666,8 @@ class Tesla:
             "request_amps": charge.get("chargeCurrentRequest") or 0,
             "actual_amps": charge.get("chargerActualCurrent") or 0,
             "volts": charge.get("chargerVoltage") or 0,
-            "max_amps": charge.get("chargerPilotCurrent") or charge.get("chargeCurrentRequestMax") or 0,
+            # The pilot only (see the Tessie snapshot): chargeCurrentRequestMax is not the plug's limit.
+            "max_amps": charge.get("chargerPilotCurrent") or 0,
             "soc": charge.get("batteryLevel"),
             "limit": charge.get("chargeLimitSoc"),
             "latitude": None,
@@ -1482,6 +1485,9 @@ class Controller:
         if state.car_note.startswith("away"):
             log("car is back in Bluetooth range")
             self.event("car", "car is back in Bluetooth range", action="back")
+            # It has been somewhere else: what was known about the plug it was on no longer holds.
+            # This reading (just below) says afresh whether it is on the shed circuit.
+            state.other_circuit, state.car_max_amps, state.car_volts, state.full_amps_done = "", 0, 0.0, False
         charging_state = snap["charging_state"] or "?"
         state.car_ready = charging_state not in {"Disconnected", "Complete"}
         if state.car_limit_wanted is not None and state.car_limit_wanted != state.car_limit_sent:
@@ -1547,8 +1553,9 @@ class Controller:
                 log(f"car is on another circuit: {why}")
                 self.event("car", f"car is on another circuit: {why}", action="circuit", circuit=why)
             state.other_circuit = why
-        elif not why and state.other_circuit and volts > 50:
-            # Charging at shed volts, from a plug the shed allows: it is back on the inverter circuit.
+        elif not why and state.other_circuit and (volts > 50 or (max_amps and "plug allows" in state.other_circuit)):
+            # Charging at shed volts, from a plug the shed allows: it is back on the inverter circuit. A flag
+            # that came from the plug's amps is also undone by a fresh pilot the shed allows, charging or not.
             log("car is back on the shed circuit")
             self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
             state.other_circuit = ""
@@ -1954,15 +1961,16 @@ class Controller:
             log(f"fast charge ended: {why}")
             self.event("service", f"fast charge ended: {why}")
             return False
-        if state.other_circuit:
+        if state.other_circuit and fresh:
             # Fast charge is for the shed outlet. A car on a house circuit already charges as fast as
-            # its plug allows and is left alone: no starts, stops or amps from here.
+            # its plug allows and is left alone: no starts, stops or amps from here. Only a reading taken
+            # after the button counts: the car may just have been plugged in at the shed (2026-11-27).
             self._end_fast(f"car is on another circuit ({state.other_circuit}); leaving it alone")
             return False
         result = ""
         if state.away:
             decision = Decision("hold", 0, 0, f"fast charge: {state.away}", "fast")
-        elif not state.car_max_amps:
+        elif not state.car_max_amps or state.other_circuit:
             if now - started > 600:
                 self._end_fast("the car did not say what its plug allows within 10 minutes (asleep or out of Bluetooth range)")
                 return False

@@ -64,6 +64,12 @@
     body { padding-bottom: 0; }
     nav { position: sticky; top: 0; bottom: auto; padding: 0.6rem 1rem 0.2rem; border-top: 0; background: rgba(12,35,64,0.9); }
   }
+  .narrow { display: none; }
+  @media (max-width: 699px) { .narrow { display: inline; } }
+  /* Add-on tabs (see README, "Add-ons"): each is another service's own page in a shadow root. */
+  .addon { color-scheme: dark; --bottom-gap: 4.6rem; }  /* for an add-on's sticky bars: the height of the bottom tab bar */
+  @media (min-width: 700px) { .addon { --bottom-gap: 0px; } }
+  main:has(.addon.on) { max-width: 1152px; }  /* room for an add-on's own two-column layout */
   header, main, footer { max-width: var(--wrap); margin-left: auto; margin-right: auto; }
   main { padding: 0.8rem 1rem 2rem; }
   .view { display: none; } .view.on { display: block; }
@@ -543,8 +549,9 @@ const postJSON = async (url, body) => {
 let paused = false;
 let rated = 0;
 getJSON('/api/history?days=1').then(h => { rated = Math.round(h.array.total || 0); }).catch(() => {});
+const views = ['live','stats','settings','logs','pi'];  // add-on tabs join before 'pi'
 function show(name) {
-  for (const id of ['live','stats','settings','logs','pi']) {
+  for (const id of views) {
     $(id).classList.toggle('on', id === name);
     $('b-' + id).classList.toggle('on', id === name);
   }
@@ -552,7 +559,37 @@ function show(name) {
   if (name === 'settings') loadSettings();
   if (name === 'logs') loadLogs();
   if (name === 'pi') loadPi();
+  if (name.startsWith('addon-')) $(name).dispatchEvent(new Event('show'));  // so its script can refresh at once
 }
+// Add-ons: other services on this Pi, each shown as one more tab (README, "Add-ons"). The add-on's
+// own page, styles and script come through /addon/<name>/ and live in a shadow root, so neither
+// page's styles or ids touch the other's. The tab appears once the add-on's service answers.
+async function loadAddon(a) {
+  const base = '/addon/' + a.name + '/', id = 'addon-' + a.name;
+  try {
+    const r = authed(await fetch(base));
+    if (!r.ok) throw new Error('not answering');
+    const main = new DOMParser().parseFromString(await r.text(), 'text/html').querySelector('main[data-app="' + a.name + '"]');
+    if (!main) throw new Error('something else answers there');
+    const host = Object.assign(document.createElement('section'), {id, className: 'view addon'});
+    for (const [k, v] of Object.entries(a.style)) host.style.setProperty(k, v);
+    const root = host.attachShadow({mode: 'open'});
+    root.append(Object.assign(document.createElement('link'), {rel: 'stylesheet', href: base + 'app.css'}), document.importNode(main, true));
+    const button = Object.assign(document.createElement('button'), {id: 'b-' + id, onclick: () => show(id)});
+    if (a.short_label) {  // the long name where there is room, the short one on a phone
+      button.append(Object.assign(document.createElement('span'), {className: 'wide', textContent: a.label}),
+                    Object.assign(document.createElement('span'), {className: 'narrow', textContent: a.short_label}));
+    } else button.textContent = a.label;
+    $('pi').before(host);
+    $('b-pi').before(button);
+    views.splice(-1, 0, id);
+    // The add-on's script finds its shadow root as document.currentScript.hostRoot.
+    document.head.append(Object.assign(document.createElement('script'), {src: base + 'app.js', hostRoot: root}));
+  } catch (e) {
+    setTimeout(() => loadAddon(a), 60000);  // registered but stopped, or still starting
+  }
+}
+getJSON('/api/addons').then(list => list.forEach(loadAddon)).catch(() => {});
 // The flow picture: each wire's dashes move at a speed set by its watts, and
 // stop when nothing flows. Battery dashes run toward the battery when it
 // charges and away from it when it discharges.

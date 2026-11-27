@@ -35,7 +35,10 @@ import subprocess
 import sys
 import threading
 import time
+import http.client
+import urllib.error
 import urllib.parse
+import urllib.request
 from datetime import date, datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -697,6 +700,31 @@ STATIC = {  # url -> (file in icons/, content type)
     "/favicon.ico": ("favicon-64.png", "image/png"),  # browsers ask for this on their own when bookmarking
 }
 
+# Add-ons: other services on this Pi, each shown as one more tab. Nothing of an add-on lives in
+# this project: it drops addons/<name>.json here (see README, "Add-ons") and keeps its own page.
+# The dashboard passes /addon/<name>/... through to it, behind the dashboard's login and HTTPS.
+ADDONS_DIR = Path(__file__).resolve().parent / "addons"
+
+
+def addons() -> dict[str, dict[str, Any]]:
+    """The add-ons registered in addons/, by name. Read on every use, so one can be added or removed live."""
+    found: dict[str, dict[str, Any]] = {}
+    for path in sorted(ADDONS_DIR.glob("*.json")):
+        data = load_json(path)
+        url = urlparse(str(data.get("url", ""))) if isinstance(data, dict) else None
+        # Only a plain http service on this Pi itself: the proxy must never be a way to reach anything else.
+        if not url or url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost"} or not re.fullmatch(r"[a-z0-9-]{1,30}", path.stem):
+            continue
+        style = data.get("style") if isinstance(data.get("style"), dict) else {}
+        found[path.stem] = {
+            "url": f"http://{url.netloc}",
+            "label": str(data.get("label") or path.stem)[:30],
+            "short_label": str(data.get("short_label") or "")[:12],
+            "style": {k: str(v)[:80] for k, v in style.items() if re.fullmatch(r"--[\w-]{1,40}", k)},
+        }
+    return found
+
+
 COOKIE = "solar_session"
 LOGIN_LOCK = threading.Lock()  # one guess at a time, one second per wrong guess
 
@@ -807,7 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._json({"error": "not found"}, 404)
         elif not self._authed():
-            if path.startswith("/api/"):
+            if path.startswith(("/api/", "/addon/")):
                 self._json({"error": "login needed"}, 401)
             else:
                 self._send(b"", "text/plain", 302, {"Location": "/login"})
@@ -892,6 +920,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "result": pi.zero_link(load_config())})
             except ValueError as exc:
                 self._json({"ok": False, "result": str(exc)})
+        elif path == "/api/addons":
+            self._json([{"name": name, **{k: v for k, v in a.items() if k != "url"}} for name, a in addons().items()])
+        elif path.startswith("/addon/"):
+            self._addon()
         elif path in {"/", "/index.html"}:
             self._send(page("index.html").replace("<!--VERSION-->", html.escape(pi.version())).encode(), "text/html; charset=utf-8")
         else:
@@ -921,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
         content_type = self.headers.get("Content-Type", "")
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= length <= 10_000:
+            if not 0 <= length <= (64_000 if path.startswith("/addon/") else 10_000):
                 self._json({"error": "too large"}, 413)
                 return
             # The login page is an ordinary form, so password managers can
@@ -935,6 +967,12 @@ class Handler(BaseHTTPRequestHandler):
             # another web page in your browser cannot quietly change settings.
             if not content_type.startswith("application/json"):
                 self._json({"error": "JSON only"}, 415)
+                return
+            if path.startswith("/addon/"):
+                if self._authed():
+                    self._addon(self.rfile.read(length))
+                else:
+                    self._json({"error": "login needed"}, 401)
                 return
             body = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(body, dict):
@@ -1040,6 +1078,27 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, 400)
         except subprocess.SubprocessError as exc:
             self._json({"error": f"command took too long: {exc}"}, 504)
+
+    def _addon(self, body: bytes | None = None) -> None:
+        """Pass an /addon/<name>/... request to that add-on's service on this Pi; a body makes it a POST.
+        The caller has checked the login. Nothing of the browser's request but the path and body goes on."""
+        name, _, rest = self.path[len("/addon/"):].partition("/")
+        addon = addons().get(name)
+        if not addon:
+            self._json({"error": "no such add-on"}, 404)
+            return
+        request = urllib.request.Request(f"{addon['url']}/{rest}", data=body,
+                                         headers={"Content-Type": "application/json"} if body is not None else {})
+        try:
+            with urllib.request.urlopen(request, timeout=20) as reply:
+                self._send(reply.read(), reply.headers.get("Content-Type", "application/json"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:  # never hand the browser a 401: this page would take it for its own login
+                self._json({"error": f"{addon['label']} asks for its own password; turn that off, it sits behind this login"}, 502)
+            else:
+                self._send(exc.read(), exc.headers.get("Content-Type", "application/json"), exc.code)
+        except (OSError, http.client.HTTPException):
+            self._json({"error": f"{addon['label']} is not answering on this Pi"}, 502)
 
     def _json(self, data: Any, code: int = 200, headers: dict[str, str] | None = None) -> None:
         self._send(json.dumps(data).encode(), code=code, headers=headers)

@@ -70,6 +70,20 @@ The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py 
 
 Being on the same Wi-Fi as the car doesn't make a cloud backend local, because Tesla has no LAN API. Bluetooth is the only local path. See `BLUETOOTH.md` for switching to it later. After the car Pi is set up, it's a change in Settings → Car connection.
 
+## Add-ons: more tabs from other services
+
+The dashboard can show another local service as one more tab, without any of that service's code living here. The add-on registers itself with one file, `addons/<name>.json` in this folder (ignored by git, kept across `update.sh`):
+
+```json
+{"label": "Mini split", "short_label": "Split", "url": "http://127.0.0.1:8081", "style": {"--surface": "#0f2440"}}
+```
+
+- `url` must be plain http on `127.0.0.1` or `localhost`: the add-on listens only on the Pi itself, with no login of its own. The dashboard passes `/addon/<name>/...` through to it, behind the dashboard's login and HTTPS. GET and JSON POST only; the browser's cookies and headers are not passed on.
+- The add-on serves `/` (a page whose content is in `<main data-app="<name>">`), `/app.css` and `/app.js`. The dashboard copies that `<main>` into a shadow root in the new tab and loads the two files, so styles and ids never clash.
+- The script finds its shadow root as `document.currentScript.hostRoot` and calls its own API relative to the path it was loaded from. A `show` event on the root's host says the tab was opened.
+- `style` holds CSS custom properties set on the tab, for the add-on's own colour variables. The dashboard sets `--bottom-gap` there (the height of the phone tab bar).
+- The tab appears when the service answers and is retried every minute while it does not. Delete the file to remove it.
+
 ## Battery policy (Settings tab)
 
 | Mode | Battery is used for the car |

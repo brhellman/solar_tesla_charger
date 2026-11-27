@@ -12,6 +12,9 @@ firstboot.conf
 .stamp
 certs/
 
+# Add-on registrations, written by each add-on's own installer (README, Add-ons)
+addons/
+
 # Built binary (see BLUETOOTH.md for the build command)
 zero/tesla-control
 

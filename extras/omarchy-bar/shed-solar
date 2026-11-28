@@ -157,7 +157,7 @@ result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$statu
        else empty end),
       # What the panels really do when it is not what was expected, and both ways the weather could go.
       (if $o.clearness != null and ((($o.pv_now // 0) - ($o.pv_expected_now // 0)) | fabs) >= ([150, 0.3 * ($o.pv_expected_now // 0)] | max)
-       then "  Sun now \($o.pv_now | kw) vs \($o.pv_expected_now | kw) expected; trusting the real sun ~\(if $o.persistence_h >= 24 then "all day" else ($o.persistence_h * 3600 | dur) end)"
+       then "  Sun now \($o.pv_now | kw) vs \($o.pv_expected_now | kw) expected; trusting the real sun \(($o.persistence_h // 0) as $h | if $h == 0 then "for now" elif $h >= 24 then "all day" else "~" + ($h * 3600 | dur) end)"
        else empty end),
       (if $o.via == "solar" and ($o | has("eta_holds") or has("eta_fades")) then
          def say: if . then when else "not today" end;

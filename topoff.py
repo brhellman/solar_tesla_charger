@@ -47,6 +47,7 @@ import history
 from common import HERE, load_json, write_json_atomic
 
 MODEL_PATH = HERE / "topoff_model.json"
+MODEL_VERSION = 2  # bump when learn() gains or changes a number, so an update relearns at once
 LEARN_SECONDS = 3600
 RECORD_SECONDS = 900
 STEP = 300  # simulation step, seconds
@@ -156,7 +157,7 @@ def learn(config: dict[str, Any], now: float | None = None) -> dict[str, Any]:
     """Every model number from history.db, each with how many samples it rests on."""
     now = time.time() if now is None else now
     nominal = nominal_wh(config)
-    model: dict[str, Any] = {"learned": now, "nominal_wh": round(nominal)}
+    model: dict[str, Any] = {"learned": now, "nominal_wh": round(nominal), "version": MODEL_VERSION}
     if not history.DB_PATH.exists():
         return model
     with history._connect() as conn:  # not readonly: the topoff table may need creating
@@ -360,7 +361,8 @@ def model(config: dict[str, Any], now: float | None = None, max_age: float = 2 *
     """The saved model, relearned when it is older than max_age (or from a different bank size)."""
     now = time.time() if now is None else now
     saved = load_json(MODEL_PATH, {}) or {}
-    if now - float(saved.get("learned") or 0) < max_age and saved.get("nominal_wh") == round(nominal_wh(config)):
+    if (now - float(saved.get("learned") or 0) < max_age and saved.get("nominal_wh") == round(nominal_wh(config))
+            and saved.get("version") == MODEL_VERSION):
         return saved
     fresh = learn(config, now)
     try:
@@ -634,7 +636,7 @@ def estimate(state: dict[str, Any], status: dict[str, Any], config: dict[str, An
                grid_at=round(best["grid_at"]) if best["grid_at"] else None, sun_left_kwh=round(best["sun_left"] / 1000, 2),
                grid_rate_w=round(grid_rate) if grid_rate else None, car_first=bool(car_w),
                sun_today_ratio=round(sun["adj"], 2), pv_now=round(sun["pv_now"]), pv_expected_now=round(sun["base_now"]),
-               persistence_h=m.get("persistence_h"))
+               persistence_h=float(m.get("persistence_h") or 1.5))
     if sun["kt"] is not None:
         out["clearness"] = round(sun["kt"], 2)
         if via == "solar":

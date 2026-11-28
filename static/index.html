@@ -774,7 +774,7 @@ function topoffLine(o) {
   // Say what the panels really do when it is not what was expected, and what each way the weather goes would mean.
   if (o.clearness != null && Math.abs(o.pv_now - o.pv_expected_now) >= Math.max(150, 0.3 * o.pv_expected_now))
     notes.push('Panels at ' + pw(o.pv_now) + ' now against ' + pw(o.pv_expected_now) + ' expected' + (o.forecast ? ' from the forecast' : '') +
-      '; the estimate trusts the real sun for about ' + (o.persistence_h >= 24 ? 'the rest of the day' : dur(o.persistence_h * 3600)) + ', the handover that predicted these panels best on past days.');
+      '; the estimate trusts the real sun for about ' + (!o.persistence_h ? 'a while' : o.persistence_h >= 24 ? 'the rest of the day' : dur(o.persistence_h * 3600)) + ', the handover that predicted these panels best on past days.');
   if (o.via === 'solar' && ('eta_holds' in o || 'eta_fades' in o)) {
     const say = t => t ? when(t) : 'not today', differ = t => !t !== !o.eta || (t && Math.abs(t - o.eta) > 1200);
     if (differ(o.eta_holds) || differ(o.eta_fades)) notes.push('If this sun holds: ' + say(o.eta_holds) + '. If it fades to the forecast: ' + say(o.eta_fades) + '.');

@@ -47,6 +47,7 @@ from typing import Any
 
 import common
 import forecast
+import topoff
 import history
 import meter
 import pi
@@ -736,6 +737,15 @@ def _read_bytes(path: Path) -> bytes:
         return b"{}"
 
 
+def topoff_now() -> dict[str, Any]:
+    """The battery top-off estimate for the Live tab, or {} if it cannot be made."""
+    try:
+        return topoff.estimate(load_json(INVERTER_STATE_PATH, {}) or {}, load_json(STATUS_PATH, {}) or {}, load_config())
+    except Exception as exc:  # a summary line must never break the Today card
+        print(f"top-off estimate failed: {exc}", flush=True)
+        return {}
+
+
 def settings_payload() -> dict[str, Any]:
     config = load_config()
     settings = load_settings(config)
@@ -860,7 +870,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/log":
             self._json({"lines": tail_lines(LOG_PATH, 120)})
         elif path == "/api/today":
-            self._json({**history.today_summary(), "forecast": forecast.summary()})
+            self._json({**history.today_summary(), "forecast": forecast.summary(), "topoff": topoff_now()})
         elif path == "/api/day":
             day = _query_str(self.path, "day", date.today().isoformat())
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
@@ -1302,7 +1312,9 @@ def main() -> None:
             faults.update(state, config)
             write_files(state)
             try:  # the history and MQTT must not count as inverter trouble (the port would be reopened)
-                recorder.add(state, load_json(STATUS_PATH, {}) or {}, config)
+                status = load_json(STATUS_PATH, {}) or {}
+                recorder.add(state, status, config)
+                topoff.tick(state, status, config)  # relearns hourly, writes an estimate down every 15 minutes
                 if mqtt:
                     mqtt.publish(state)
             except Exception as exc:

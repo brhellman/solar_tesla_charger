@@ -1,0 +1,190 @@
+"""Checks for topoff.py: it must learn a known battery back out of its history, estimate sensibly,
+and correct itself from how its own estimates turned out.
+
+Run from the app folder:  python3 tests/test_topoff.py
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(HERE))
+TMP = Path(tempfile.mkdtemp(prefix="solar-topoff-"))
+os.environ["SOLAR_RUN_DIR"] = str(TMP / "run")
+
+import history  # noqa: E402
+import topoff  # noqa: E402
+
+history.DB_PATH = TMP / "history.db"
+history.BACKUP_PATH = TMP / "history.db.bak"
+topoff.MODEL_PATH = TMP / "topoff_model.json"
+
+CONFIG = json.loads((HERE / "config.example.json").read_text())
+CONFIG["site"]["forecast"] = False
+
+# The made-up shed the history is generated from; learn() has to find these again.
+K = 108.0          # Wh per SOC point (a 10.8 kWh bank)
+LOSS_A, LOSS_B = 60.0, 0.10
+LOSS_NIGHT = 50.0
+LOAD = 80.0
+GRID_RATE = 2200.0
+GRID_AT = 10.0
+PEAK = 1800.0
+DAY0 = datetime(2027, 3, 1).timestamp()
+
+
+def sun(t: float, factor: float) -> float:
+    hour = datetime.fromtimestamp(t).hour + datetime.fromtimestamp(t).minute / 60
+    return max(0.0, math.sin(math.pi * (hour - 7) / 10)) * PEAK * factor if 7 <= hour <= 17 else 0.0
+
+
+def make_history(days: int = 14, soc: float = 50.0) -> float:
+    """Write `days` of 5-minute rows; returns the time after the last row."""
+    history.DB_PATH.unlink(missing_ok=True)
+    for extra in ("-wal", "-shm"):
+        Path(str(history.DB_PATH) + extra).unlink(missing_ok=True)
+    history._schema_ready.clear()
+    weather = [1.0, 0.05, 0.05, 0.05, 0.05, 0.9, 0.5]  # a cloudy stretch, so the grid charger runs
+    rows, grid = [], False
+    t = DAY0
+    while t < DAY0 + days * 86400:
+        mid = t + 150
+        pv = sun(mid, weather[int((t - DAY0) // 86400) % len(weather)])
+        if soc <= GRID_AT:
+            grid = True
+        if grid:
+            net = GRID_RATE
+        else:
+            net = pv - (LOSS_A + LOSS_B * pv if pv > 5 else LOSS_NIGHT) - LOAD
+        if soc >= 100 and net > 0:
+            pv, net = (LOAD + LOSS_A) / (1 - LOSS_B), 0.0  # full: the inverter throttles the panels to the load
+        before = soc
+        soc = min(100.0, max(0.0, soc + net * 300 / 3600 / K))
+        if grid and soc >= 100:
+            grid = False
+        rows.append((int(t), datetime.fromtimestamp(t).date().isoformat(), 300.0, pv * 300 / 3600, pv * 300 / 3600, LOAD * 300 / 3600,
+                     GRID_RATE * 300 / 3600 if grid else 0.0, 300.0 if grid else 0.0, max(net, 0) * 300 / 3600, max(-net, 0) * 300 / 3600,
+                     round((before + soc) / 2, 1), round(min(before, soc), 1), 0.0, 53.0))
+        t += 300
+    with history._connect() as conn:
+        conn.executemany(
+            "INSERT INTO samples (t, day, secs, pv1_wh, pv_wh, load_wh, grid_wh, grid_secs, batt_in_wh, batt_out_wh, soc, soc_min, car_wh, batt_v)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    return t
+
+
+def state(soc: float, net: float, now: float, load: float = LOAD) -> dict:
+    return {"battery_soc": soc, "battery_volts": 53.0, "charge_watts": max(net, 0), "battery_discharge_amps": max(-net, 0) / 53,
+            "load_watts": load, "grid_active": False, "time_epoch": now}
+
+
+def test_interp() -> None:
+    w = [[1000, 0], [4600, 1000], [8200, 0]]
+    assert topoff.interp(w, 2800) == 500 and topoff.interp(w, 4600) == 1000
+    assert topoff.interp(w, 100) == 0.0 and topoff.interp(w, -5000) is None and topoff.interp([], 10) is None
+
+
+def test_learns_the_battery_back() -> None:
+    end = make_history()
+    m = topoff.learn(CONFIG, end)
+    assert abs(m["wh_per_pct"] - K) / K < 0.05, m["wh_per_pct"]
+    assert abs(m["loss_a"] - LOSS_A) < 15 and abs(m["loss_b"] - LOSS_B) < 0.02, (m["loss_a"], m["loss_b"])
+    assert abs(m["loss_night"] - LOSS_NIGHT) < 5, m["loss_night"]
+    assert all(abs(v - LOAD) < 5 for v in m["load_by_hour"]), m["load_by_hour"]
+    assert m["grid_charges"] >= 1 and abs(m["grid_rate"] - GRID_RATE) < 50 and m["grid_start_soc"] <= GRID_AT + 1, m
+    assert max(m["pv_sunny"]) > 1000 and m["pv_typical"][2] == 0  # sun by day (on good days), none at 2 AM
+    assert m["fills"] >= 2 and m["gain"] == 1.0  # nothing estimated yet, so nothing to correct
+
+
+def test_estimate_close_to_the_real_fill() -> None:
+    """From a mid-morning SOC on a sunny day, the estimate should land near when the made-up shed fills."""
+    end = make_history()
+    m = topoff.learn(CONFIG, end)
+    now = DAY0 + 14 * 86400 + 10 * 3600  # 10 AM on a day like day 0 (weather factor 1.0)
+    soc = 70.0
+    pv = sun(now, 1.0)
+    net = pv - LOSS_A - LOSS_B * pv - LOAD
+    # The truth, stepping the same physics forward.
+    truth, e, t = None, soc, now
+    while t < now + 86400:
+        p = sun(t + 150, 1.0)
+        e += (p - (LOSS_A + LOSS_B * p if p > 5 else LOSS_NIGHT) - LOAD) * 300 / 3600 / K
+        t += 300
+        if e >= topoff.FULL_SOC:
+            truth = t
+            break
+    m["pv_typical"] = [round(sun(DAY0 + h * 3600 + 1800, 1.0)) for h in range(24)]  # a sunny-day profile, as the forecast would give
+    est = topoff.estimate(state(soc, net, now), {}, CONFIG, now, m, [])
+    assert est["ok"] and est["via"] == "solar" and est["eta"], est
+    assert abs(est["need_kwh"] - 30 * K / 1000) < 0.05
+    assert truth and abs(est["eta"] - truth) <= 30 * 60, (datetime.fromtimestamp(est["eta"]), datetime.fromtimestamp(truth))
+
+
+def test_full_stale_and_grid() -> None:
+    end = make_history()
+    m = topoff.learn(CONFIG, end)
+    assert topoff.estimate(state(100, 0, end), {}, CONFIG, end, m, [])["full"]
+    assert not topoff.estimate(state(60, 0, end - 3600), {}, CONFIG, end, m, [])["ok"]  # an hour-old reading: no estimate
+    on_grid = dict(state(40, 2200, end), grid_active=True)
+    est = topoff.estimate(on_grid, {}, CONFIG, end, m, [])
+    hours = 60 * K / GRID_RATE
+    assert est["via"] == "grid" and abs((est["eta"] - end) / 3600 - hours) < 0.4, (est, hours)
+    night = DAY0 + 14 * 86400 + 21 * 3600  # 9 PM, low battery, cloudy profile: it should find the grid switch-over
+    m2 = dict(m, pv_typical=[0] * 24)
+    est = topoff.estimate(state(14, -130, night), {}, CONFIG, night, m2, [])
+    assert est["via"] == "grid_auto" and est["grid_at"] and est["eta"] > est["grid_at"], est
+
+
+def test_corrects_itself() -> None:
+    """Estimates that kept saying 'twice as long as it took' must pull the rate correction up,
+    and the accuracy line must report how far off they were."""
+    end = make_history()
+    fills = topoff.fills(topoff._rows(history._connect(readonly=True), 0, end))
+    assert len(fills) >= 2
+    with history._connect() as conn:
+        rows = topoff._rows(conn, 0, end)
+        for full_at in fills:
+            # Solar fills only: no grid slots in the two hours before.
+            if any(r["grid"] for r in rows if full_at - 7200 <= r["t"] < full_at):
+                continue
+            for back in (2 * 3600, 1.5 * 3600, 3600):
+                t = full_at - back
+                actual_h = sum(r["secs"] for r in rows if t <= r["t"] < full_at and r["net"] > 50) / 3600
+                conn.execute("INSERT INTO topoff (t, soc, need_wh, eta, via, gain, charge_h) VALUES (?,?,?,?,?,?,?)",
+                             (int(t), 90, 1000, t + 2 * back, "solar", 1.0, 2 * actual_h))
+    m = topoff.learn(CONFIG, end)
+    assert m["scored_fills"] >= 2 and m["gain"] > 1.3, m
+    assert m["accuracy"]["near"]["bias_min"] > 0, m["accuracy"]  # they said later than it happened
+    # Grid-fallback estimates are never scored: the bottom of the SOC scale is too unreliable.
+    with history._connect() as conn:
+        conn.execute("DELETE FROM topoff")
+        conn.execute("INSERT INTO topoff (t, soc, need_wh, eta, via, gain, charge_h) VALUES (?,?,?,?,?,?,?)",
+                     (int(fills[-1] - 3600), 90, 1000, fills[-1] + 99999, "grid_auto", 1.0, 1.0))
+    m = topoff.learn(CONFIG, end)
+    assert m["scored"] == 0 and m["gain"] == 1.0 and not m["accuracy"]
+
+
+def test_tick_records_every_15_minutes() -> None:
+    end = make_history()
+    topoff._state["recorded"] = 0.0
+    topoff.MODEL_PATH.unlink(missing_ok=True)
+    for i in range(0, 3600, 5):
+        topoff.tick(state(60, 500, end + i), {}, CONFIG, end + i)
+    with history._connect(readonly=True) as conn:
+        n = conn.execute("SELECT COUNT(*) FROM topoff WHERE t >= ?", (int(end),)).fetchone()[0]
+    assert n == 4, n
+    assert topoff.MODEL_PATH.exists()
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"{name}: ok")

@@ -121,6 +121,8 @@
   .hint { color: var(--muted); font-size: 0.8rem; }
   .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem 1rem; margin-top: 0.7rem; }
   @media (min-width: 700px) { .kv { grid-template-columns: repeat(3, 1fr); } }
+  .topoff { margin-top: 0.45rem; line-height: 1.45; }
+  .topoff small { display: block; color: var(--muted); margin-top: 0.2rem; }
   .kv .v { font-weight: 600; margin-top: 0.15rem; word-break: break-word; }
   .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.7rem; }
   .btn.danger { color: var(--red); border-color: rgba(255,141,141,0.5); }
@@ -351,6 +353,7 @@
     </div>
     <div class="panel" style="margin-top:0.75rem" id="todaycard">
       <div class="k">Today</div>
+      <div class="topoff" id="topoff" hidden></div>
       <div class="kv" id="today-kv"><div class="hint">No rows for today yet.</div></div>
       <div class="hint" id="yday-line" style="margin-top:0.5rem"></div>
     </div>
@@ -734,6 +737,46 @@ function showBanner(s, st, stale, chargerStale) {
   b.innerHTML = lines.join('<br>');
   b.className = 'banner' + (stale || chargerStale || serious || (st.car || '').startsWith('zero offline') ? '' : ' warn');
 }
+// The battery top-off line on the Today card: energy still needed, when it should be full and how.
+// Every number comes from topoff.py, which learns them from the history and checks itself.
+function topoffLine(o) {
+  if (!o || !o.ok) return '';
+  const now = Date.now() / 1000, cap = kwh(o.capacity_kwh) + ' kWh';
+  if (o.full) return 'Battery <b>full</b>, ' + cap + ' stored.';
+  const pw = v => Math.abs(v) >= 1000 ? (Math.abs(v) / 1000).toFixed(1) + ' kW' : Math.round(Math.abs(v)) + ' W';
+  const dur = s => { const m = Math.max(1, Math.round(s / 60)); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 && m < 600 ? ' ' + m % 60 + ' min' : ''); };
+  const when = t => {  // the further away, the rounder: 5 min, 15 min, then the hour
+    const ahead = t - now, step = ahead < 3 * 3600 ? 300 : ahead < 12 * 3600 ? 900 : 3600;
+    const r = Math.round(t / step) * step, d = new Date(r * 1000), today = new Date();
+    const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
+    return (days === 0 ? '' : days === 1 ? 'tomorrow ' : d.toLocaleDateString([], {weekday: 'long'}) + ' ') + hhmm(r);
+  };
+  const sun = o.forecast ? 'the forecast sun' : 'a typical recent day';
+  let s = '<b>' + kwh(o.need_kwh) + ' kWh</b> to top off the battery (' + Math.round(o.soc) + ' % of ' + cap + '). ';
+  s += o.rate_w > 30 ? 'Charging at ' + pw(o.rate_w) + ' now' : o.rate_w < -30 ? 'Discharging ' + pw(o.rate_w) + ' now' : 'Holding steady now';
+  if (o.via === 'grid' && o.eta) {
+    s += ' from the grid: full around ' + when(o.eta) + ' (' + dur(o.eta - now) + ').';
+  } else if (o.via === 'grid_auto' && o.eta) {
+    s += '. If the sun does not catch up, it slides' + (o.low_soc != null ? ' to about ' + o.low_soc + ' %' : '') + ' and the inverter switches to the grid around ' +
+      when(o.grid_at) + ', charging at ' + pw(o.grid_rate_w) + ': full around ' + when(o.eta) + '.';
+  } else if (o.eta) {
+    const dip = o.low_soc != null && o.low_at < o.eta ? ', dipping to ' + o.low_soc + ' % around ' + when(o.low_at) + ' first' : '';
+    s += '. With ' + sun + ' it should be full around <b>' + when(o.eta) + '</b> (' + dur(o.eta - now) + dip +
+      (o.avg_rate_w ? '; about ' + o.charge_h.toFixed(1) + ' h of charging at ' + pw(o.avg_rate_w) + ' on average' : '') + ').';
+  } else {
+    s += '. ' + (o.forecast ? 'The forecast sun' : 'Sun like recent days') + ' will not fill it in the next 3 days' +
+      (o.sun_left_kwh > 0.05 ? ' (today adds about ' + kwh(o.sun_left_kwh) + ' kWh)' : '') + '.';
+  }
+  if (o.via === 'solar' && o.rate_w > 100 && (!o.eta || o.eta - now > 6 * 3600)) s += ' Holding today\u2019s ' + pw(o.rate_w) + ' it would need about ' + dur(o.need_kwh * 3600000 / o.rate_w) + ' of sun like this.';
+  if (o.via === 'solar' && o.grid_hours && (!o.eta || o.eta - now > 6 * 3600)) s += ' The grid charger (' + pw(o.grid_rate_w) + ') would take about ' + dur(o.grid_hours * 3600) + '.';
+  if (o.car_first) s += ' The car is charging and gets the sun first while it lasts.';
+  const notes = [];
+  if (o.forecast && o.sun_today_ratio && Math.abs(o.sun_today_ratio - 1) >= 0.2 && o.eta && o.eta - now < 12 * 3600)
+    notes.push('Today\u2019s sun is running ' + Math.round(Math.abs(o.sun_today_ratio - 1) * 100) + ' % ' + (o.sun_today_ratio < 1 ? 'below' : 'above') + ' what was expected, and the estimate allows for it.');
+  if (o.accuracy) notes.push('Estimates this far ahead have landed within about ' + dur(o.accuracy.typical_min * 60) + ' (median of ' + o.accuracy.n + ' checked against real fills).');
+  else notes.push('Still calibrating: it checks each estimate against the real fill and tightens with every one (' + (o.fills || 0) + ' fills in the history so far).');
+  return s + '<small>' + notes.join(' ') + '</small>';
+}
 async function loadToday() {
   try {
     const t = await getJSON('/api/today'), d = t.today, y = t.yesterday;
@@ -747,6 +790,9 @@ async function loadToday() {
       cell('Grid', d.grid_kwh > 0.01 ? 'USED ' + kwh(d.grid_kwh) + ' kWh' : 'not used'),
       cell('Not charging', (d.low_hours || 0).toFixed(1) + ' h daylight without enough sun' + (d.nodata_hours ? ', ' + d.nodata_hours.toFixed(1) + ' h no data' : '') + (d.hard_hours ? ', ' + d.hard_hours.toFixed(1) + ' h hard stop' : '')),
     ].join('') : '<div class="hint">No rows for today yet.</div>';
+    const top = topoffLine(t.topoff);
+    $('topoff').innerHTML = top;
+    $('topoff').hidden = !top;
     const fc = t.forecast || {};
     if (fc.today_kwh != null) $('today-kv').insertAdjacentHTML('beforeend', cell('Forecast', 'about ' + kwh(fc.today_kwh) + ' kWh today' + (fc.tomorrow_kwh != null ? ', ' + kwh(fc.tomorrow_kwh) + ' kWh tomorrow' : '')));
     $('yday-line').textContent = y ? 'Yesterday: ' + line(y) : '';

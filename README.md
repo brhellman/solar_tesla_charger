@@ -59,6 +59,26 @@ Everything needed to judge later whether this setup works, and under what condit
 
 The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py --days 30 --events` (on the Pi) all read from it. For anything else, `sqlite3 history.db` works on a copy: `history.db.bak` is a clean file you can `scp` home.
 
+## Battery top-off estimate
+
+The Today card on the Live tab opens with how much energy the shed battery still needs to be full and when it should get there, for example *"1.83 kWh to top off the battery (83 % of 10.8 kWh). Charging at 802 W now. With the forecast sun it should be full around 12:50 PM (1 h 45 min; about 1.8 h of charging at 1.0 kW on average)."* It also says when the battery will dip overnight first, when the grid charger is doing the work, when the inverter would switch to the grid if the sun doesn't come through, and how long the grid charger would take instead.
+
+`topoff.py` makes the estimate, and it learns every number from `history.db` instead of taking them from Settings:
+
+- **Capacity**: watt-hours per SOC point, from charging stretches. This is the bank as the inverter's SOC sees it, aging included.
+- **Losses**: the inverter's own draw, fitted as a + b × PV by day and taken as a flat median at night.
+- **Load**: the shed's load by hour of day (trimmed mean of the last week, car left out), blended with what it draws right now.
+- **Sun**: the forecast times a per-hour correction learned from how the forecast compared with the panels over two weeks. Without a forecast it uses the median recent day. Either way, today's remainder is scaled by how today has gone so far. Slots where a full battery throttled the panels are left out.
+- **Grid charger**: its rate, and the SOC it switches over at, from the times it ran.
+- **Taper**: the minutes from 98 % to full, from real fills.
+
+The estimate also checks itself. Every 15 minutes the reader writes it to the `topoff` table. When the battery fills, each estimate is scored against the real time, and two things come back:
+
+- **How close estimates have been**, by how far ahead they looked (under 3 h, 3 to 12 h, over 12 h). The card shows the figure for the current estimate's range.
+- **A correction to the solar charging rate.** It is learned from near estimates (under 3 h) of solar-only fills, with one vote per fill. Far estimates are left out because solar fills only happen on good days, so scoring them would always make the model look too slow. Grid-fallback estimates are never scored, because the bottom of this inverter's SOC scale re-syncs from the voltage and jumps.
+
+The learned numbers are in `topoff_model.json`, relearned hourly.
+
 ## What runs where
 
 | Piece | Where | Network |

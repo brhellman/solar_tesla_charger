@@ -21,6 +21,7 @@ zero/tesla-control
 # State written at runtime
 VERSION
 forecast.json
+topoff_model.json
 RESTARTING
 CHECK_CAR
 settings.json

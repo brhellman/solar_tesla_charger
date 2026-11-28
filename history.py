@@ -76,6 +76,15 @@ CREATE TABLE IF NOT EXISTS forecast (
   watts TEXT,                     -- JSON [[epoch, watts], ...] of the latest forecast
   fetched REAL
 );
+CREATE TABLE IF NOT EXISTS topoff (
+  t INTEGER PRIMARY KEY,          -- when the battery top-off estimate was made (topoff.py, every 15 minutes)
+  soc REAL, need_wh REAL,
+  eta REAL,                       -- when it said the battery would be full (NULL: not within 3 days)
+  via TEXT,                       -- solar | grid | grid_auto
+  gain REAL,                      -- the learned rate correction it used
+  charge_h REAL,                  -- hours of charging it expected before full
+  full_at REAL                    -- when the battery really got full, filled in afterwards
+);
 """
 
 # Columns added after the first release; ALTER TABLE on open so old files keep working.

@@ -222,6 +222,37 @@ def test_nowcast_learns_and_follows_the_real_sun() -> None:
     assert "clearness" not in est
 
 
+def test_inverter_idle_learned_or_configured() -> None:
+    import time as _t
+    topoff.MODEL_PATH.unlink(missing_ok=True)
+    assert topoff.inverter_idle(CONFIG, 1000) == (float(CONFIG["inverter"]["idle_watts"]), "configured")
+    good = {"learned": _t.time(), "loss_a": 70.0, "loss_b": 0.1, "loss_night": 45.0, "loss_day_samples": 500}
+    topoff.MODEL_PATH.write_text(json.dumps(good))
+    assert topoff.inverter_idle(CONFIG, 1000) == (170.0, "learned") and topoff.inverter_idle(CONFIG, 0)[0] == 45.0
+    os.utime(topoff.MODEL_PATH, (_t.time() + 1, _t.time() + 1))  # a newer file is read again
+    topoff.MODEL_PATH.write_text(json.dumps(dict(good, loss_day_samples=50)))  # too little history to trust
+    os.utime(topoff.MODEL_PATH, (_t.time() + 2, _t.time() + 2))
+    assert topoff.inverter_idle(CONFIG, 1000)[1] == "configured"
+    topoff.MODEL_PATH.write_text(json.dumps(dict(good, learned=_t.time() - 3 * 86400)))  # stale
+    os.utime(topoff.MODEL_PATH, (_t.time() + 3, _t.time() + 3))
+    assert topoff.inverter_idle(CONFIG, 1000)[1] == "configured"
+    topoff.MODEL_PATH.unlink()
+
+
+def test_battery_checks() -> None:
+    import sungold_monitor as sm
+    # The Pi's inverter as read on 2026-11-28: USE type, 57.6 V cap, 58.4 V boost and float, temperature compensation 5.
+    regs = {"E003": 48, "E004": 0, "E006": 144, "E007": 146, "E008": 146, "E009": 146, "E014": 5, "E01B": 109, "E01F": 10,
+            "E020": 100, "E20A": 1450, "E205": 400, "E20F": 2}
+    texts = " | ".join(c["level"] + ": " + c["text"] for c in sm.battery_checks(regs, CONFIG))
+    assert "warn: Temperature compensation" in texts and "warn: Float is 58.4 V (capped at 57.6 V)" in texts, texts
+    assert "info: Boost is set to 58.4 V" in texts and "info: Max charge current is 145 A" in texts and "stays there until" in texts
+    tuned = dict(regs, E008=144, E009=136, E014=0, E20A=1000, E020=40)
+    assert sm.battery_checks(tuned, CONFIG) == [], sm.battery_checks(tuned, CONFIG)
+    assert any("not below the charger's hard stop" in c["text"] for c in sm.battery_checks(dict(tuned, E01B=121), CONFIG))
+    assert not any("Temperature" in c["text"] for c in sm.battery_checks(dict(regs, E004=8), CONFIG))  # a lithium type ignores it
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -155,6 +155,15 @@ SRNE_SETTINGS: list[tuple[str, str, str, Any]] = [
     ("28", "Grid charge current limit", "E205", "A"),
     ("04", "Battery to grid below", "E01B", "V"),
     ("05", "Grid back to battery above", "E022", "V"),
+    # Charging. With battery type USE these are the lead-acid style stages; with a lithium type the
+    # inverter reads 0xE008 as the overcharge stop and 0xE009 as where charging resumes.
+    ("", "Charge voltage limit (hard cap)", "E006", "V"),
+    ("", "Boost (bulk) voltage", "E008", "V"),
+    ("", "Float voltage", "E009", "V"),
+    ("", "Boost return voltage", "E00A", "V"),
+    ("", "Boost time", "E012", "min"),
+    ("", "Equalize voltage", "E007", "V"),
+    ("", "Temperature compensation", "E014", "mV/\u00b0C per 2 V"),
     ("14", "Low voltage alarm", "E00C", "V"),
     ("12", "Over-discharge shutdown (delayed)", "E00D", "V"),
     ("13", "Over-discharge delay", "E010", "s"),
@@ -190,6 +199,63 @@ def describe_settings(regs: dict[str, int]) -> list[dict[str, Any]]:
         else:
             value = f"{raw} {kind}"
         out.append({"menu": menu, "name": name, "value": value, "reg": reg, "raw": raw})
+    return out
+
+
+LITHIUM_TYPES = {6, 7, 8, 13, 14}  # L14, L15, L16, N13, N14 on the battery type menu
+
+
+def battery_checks(regs: dict[str, int], config: dict[str, Any]) -> list[dict[str, str]]:
+    """The inverter's charge settings against the battery bank in config.json (the Cubix 100 defaults:
+    LiFePO4 16S, 58.4 V absolute max, 50 A recommended and 100 A max per battery). Each entry is
+    {"level": "warn" | "info", "text": ...}; nothing here is ever written to the inverter."""
+    bat = config.get("batteries", {})
+    count = int(bat.get("count") or 1)
+    vmax = float(bat.get("max_charge_volts") or 58.4)
+    amps_rec = float(bat.get("charge_amps_each") or 50) * count
+    amps_max = float(bat.get("max_charge_amps_each") or 100) * count
+    scale = (regs.get("E003") or 12) / 12
+    volts = lambda reg: regs[reg] / 10 * scale if reg in regs else None  # noqa: E731
+    out: list[dict[str, str]] = []
+
+    def add(level: str, text: str) -> None:
+        out.append({"level": level, "text": text})
+
+    lithium = regs.get("E004") in LITHIUM_TYPES
+    cap, boost, flt = volts("E006"), volts("E008"), volts("E009")
+    if not lithium and regs.get("E014"):
+        add("warn", f"Temperature compensation is {regs['E014']} mV/\u00b0C per 2 V cell (0xE014). That is for lead-acid: in a cold shed it "
+                    f"raises the charge targets by about {regs['E014'] * 24 * 20 / 1000:.1f} V at 5 \u00b0C"
+                    + (f", leaving only the {cap:.1f} V cap between the battery and it" if cap is not None else "") + ". LiFePO4 wants 0.")
+    if cap is not None and cap > vmax:
+        add("warn", f"The charge voltage cap is {cap:.1f} V, above the battery's {vmax:.1f} V maximum.")
+    if boost is not None and cap is not None and boost > cap + 0.05:
+        gentle = 56.8 <= cap <= 57.6
+        add("info", f"Boost is set to {boost:.1f} V but the {cap:.1f} V cap stops it first, so charging ends near {cap:.1f} V "
+                    f"({cap / 16:.2f} V per cell)" + (", inside the 3.55 to 3.60 V per cell that fills LiFePO4 gently. Setting boost to the "
+                    "same value would make that explicit." if gentle else ". 56.8 to 57.6 V (3.55 to 3.60 V per cell) fills LiFePO4 with less strain."))
+    if not lithium and flt is not None and flt > 55.2:
+        held = min(flt, cap) if cap is not None else flt
+        add("warn", f"Float is {flt:.1f} V" + (f" (capped at {held:.1f} V)" if held < flt else "") + f": {held / 16:.2f} V per cell. If the "
+                    "inverter holds that all afternoon it wears LiFePO4; 54.0 to 54.4 V (3.375 to 3.40 V per cell) keeps it topped up gently.")
+    charge = regs.get("E20A")
+    if charge is not None and charge / 10 > amps_rec:
+        add("warn" if charge / 10 > amps_max else "info",
+            f"Max charge current is {charge / 10:.0f} A; {count} batteries are rated {amps_rec:.0f} A recommended, {amps_max:.0f} A max. "
+            f"Your panels and the {regs.get('E205', 0) / 10:.0f} A grid charger cannot reach it today, but it is the only cap if more panels go up.")
+    grid_charge = regs.get("E205")
+    if grid_charge is not None and grid_charge / 10 > amps_rec:
+        add("warn", f"Grid charge current is {grid_charge / 10:.0f} A, above the {amps_rec:.0f} A recommended for {count} batteries.")
+    to_grid = volts("E01B")
+    if to_grid is not None and to_grid >= float(bat.get("hard_stop_volts") or 48):
+        add("warn", f"Battery-to-grid voltage {to_grid:.1f} V is not below the charger's hard stop ({bat.get('hard_stop_volts')} V): "
+                    "the inverter could switch the car onto the grid before the Pi stops it.")
+    back = regs.get("E020")
+    if back is not None and back >= 95 and regs.get("E20F") in (1, 2):
+        add("info", f"Once the battery drops to {regs.get('E01F', '?')} % the inverter takes the grid and stays there until the battery "
+                    f"is back to {back} % (menu 62), charging it from the grid in the meantime. That is about "
+                    f"{(back - (regs.get('E01F') or 10)) / 100 * count * float(bat.get('amp_hours_each') or 100) * float(bat.get('nominal_volts') or 51.2) / 1000:.0f} kWh "
+                    "bought each time, some of which the next day's sun could have supplied. A lower setting lets the sun finish the job.")
     return out
 
 
@@ -336,6 +402,10 @@ class SrneInverter:
                     continue
         if regs:
             self.settings = {"read_at": time.time(), "regs": regs, "named": describe_settings(regs)}
+            try:
+                self.settings["checks"] = battery_checks(regs, load_config())
+            except Exception as exc:  # a check must never stop the reader
+                self.settings["checks"] = [{"level": "info", "text": f"battery checks failed: {exc}"}]
 
 
 def _signed(value: int) -> int:

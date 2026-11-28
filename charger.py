@@ -34,6 +34,7 @@ from typing import Any, Callable
 
 import forecast
 import history
+import topoff
 from common import (
     CHECK_CAR_PATH,
     CONTROLLER_STATE_PATH,
@@ -739,8 +740,9 @@ def budget(
         measured = metered(plant)
         car = (measured if measured is not None else state.amps * watts_per_amp(state, config)) if state.charging else 0
         other = max(0.0, plant.load_watts - car)
-    pv_surplus = plant.pv_watts - inverter["idle_watts"] - other
-    reason = f"pv {plant.pv_watts:.0f} - idle {inverter['idle_watts']:.0f} - other {other:.0f}"
+    idle, how = topoff.inverter_idle(config, plant.pv_watts)  # learned from history once there is enough of it
+    pv_surplus = plant.pv_watts - idle - other
+    reason = f"pv {plant.pv_watts:.0f} - idle {idle:.0f}{' (learned)' if how == 'learned' else ''} - other {other:.0f}"
 
     mode = settings["battery_mode"]
     soc, volts = plant.battery_soc, plant.battery_volts
@@ -1207,7 +1209,7 @@ class Controller:
         if plant is None:
             return False
         other = inverter["shed_other_load_watts"] if plant.load_watts is None else plant.load_watts
-        return plant.pv_watts - inverter["idle_watts"] - other >= float(self.settings.get("start_watts", 650))
+        return plant.pv_watts - topoff.inverter_idle(self.config, plant.pv_watts)[0] - other >= float(self.settings.get("start_watts", 650))
 
     def _car_sized_load(self) -> bool:
         """Is the car outlet drawing (meter), or is the inverter carrying more than the shed alone

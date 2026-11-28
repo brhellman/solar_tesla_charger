@@ -658,6 +658,29 @@ def estimate(state: dict[str, Any], status: dict[str, Any], config: dict[str, An
     return out
 
 
+# ---------------------------------------------------------------- for the charger
+
+_losses_cache: dict[str, Any] = {"mtime": None, "m": {}}
+
+
+def inverter_idle(config: dict[str, Any], pv: float) -> tuple[float, str]:
+    """What the inverter keeps for itself at this PV, for the charger's surplus: the learned
+    a + b x PV by day and idle by night once the model rests on enough history and is fresh,
+    else the configured idle_watts. Returns (watts, how it was found)."""
+    fallback = float(config["inverter"]["idle_watts"])
+    try:
+        mtime = MODEL_PATH.stat().st_mtime
+    except OSError:
+        return fallback, "configured"
+    if mtime != _losses_cache["mtime"]:
+        _losses_cache.update(mtime=mtime, m=load_json(MODEL_PATH, {}) or {})
+    m = _losses_cache["m"]
+    if time.time() - float(m.get("learned") or 0) > 2 * 86400 or int(m.get("loss_day_samples") or 0) < 200 or "loss_a" not in m:
+        return fallback, "configured"
+    watts = float(m["loss_a"]) + float(m["loss_b"]) * pv if pv > 5 else float(m.get("loss_night") or fallback)
+    return watts, "learned"
+
+
 # ---------------------------------------------------------------- the reader's hook
 
 

@@ -27,6 +27,7 @@ history.DB_PATH = TMP / "history.db"
 history.BACKUP_PATH = TMP / "history.db.bak"
 history.ENERGY_PATH = TMP / "energy_log.jsonl"
 forecast.CACHE_PATH = TMP / "forecast.json"
+charger.topoff.MODEL_PATH = TMP / "topoff_model.json"  # none: the configured inverter idle, never a learned one from this machine
 forecast.expected_watts = lambda now=None: 1500.0  # a bright day unless a test says otherwise
 
 CONFIG = json.loads((HERE / "config.example.json").read_text())

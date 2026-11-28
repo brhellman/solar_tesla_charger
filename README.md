@@ -59,6 +59,20 @@ Everything needed to judge later whether this setup works, and under what condit
 
 The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py --days 30 --events` (on the Pi) all read from it. For anything else, `sqlite3 history.db` works on a copy: `history.db.bak` is a clean file you can `scp` home.
 
+## Inverter and battery checks (Pi tab)
+
+The Pi tab shows the inverter's menu settings, read every 10 minutes and never written. That includes the charge stages: the charge voltage cap, boost, float, boost time, equalize and temperature compensation.
+
+Each read is checked against the battery bank in Settings, which defaults to the Eco-Worthy Cubix 100: LiFePO4 16S, 58.4 V maximum charge, 50 A recommended and 100 A maximum per battery. The checks flag:
+
+- lead-acid temperature compensation left on;
+- a float or cap that holds LiFePO4 at the top;
+- charge currents above the bank's rating;
+- a battery-to-grid voltage at or above the charger's hard stop;
+- a "back to battery" SOC that makes the grid refill the whole bank each time.
+
+The charger's PV surplus also subtracts the inverter's own draw as learned from history (a + b × PV by day, idle at night), once two days or more of fresh history back it. Until then it uses the configured idle watts.
+
 ## Battery top-off estimate
 
 The Today card on the Live tab opens with how much energy the shed battery still needs to be full and when it should get there, for example *"1.83 kWh to top off the battery (83 % of 10.8 kWh). Charging at 802 W now. With the forecast sun it should be full around 12:50 PM (1 h 45 min; about 1.8 h of charging at 1.0 kW on average)."* It also says when the battery will dip overnight first, when the grid charger is doing the work, when the inverter would switch to the grid if the sun doesn't come through, and how long the grid charger would take instead.

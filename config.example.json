@@ -29,7 +29,10 @@
     "nominal_volts": 51.2,
     "hard_floor_soc": 10,
     "hard_stop_volts": 48.0,
-    "comment": "Eco-Worthy 48 V LiFePO4 (16S, 51.2 V nominal). The hard floor stops the car no matter what the web page says. The Sungold back-to-grid voltage must be set BELOW hard_stop_volts, or the inverter can switch the car onto the grid first."
+    "max_charge_volts": 58.4,
+    "charge_amps_each": 50,
+    "max_charge_amps_each": 100,
+    "comment": "Eco-Worthy Cubix 100, 48 V LiFePO4 (16S, 51.2 V nominal, 58.4 V max charge, 50 A recommended / 100 A max per battery); the Pi tab checks the inverter's charge settings against these. The hard floor stops the car no matter what the web page says. The Sungold back-to-grid voltage must be set BELOW hard_stop_volts, or the inverter can switch the car onto the grid first."
   },
   "inverter": {
     "model": "Sungold 10K",

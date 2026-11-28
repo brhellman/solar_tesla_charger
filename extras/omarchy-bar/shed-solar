@@ -20,6 +20,7 @@ ALERTED="$DIR/alerted"        # the warnings last notified, so each one pops up 
 PENDING="$DIR/pending"        # "<epoch> <key>": the warnings now showing and since when; they must hold before they pop up
 LASTPOP="$DIR/lastpop"        # "<epoch> <key>" of the last pop-up, so a flapping warning stays quiet
 FAILS="$DIR/fails"            # epoch of the first run in a row the Pi did not answer
+TOPOFF="$DIR/topoff.json"     # the last battery top-off estimate; it changes slowly, so fetched once a minute
 DOWN_AFTER=60                 # seconds without an answer before "Pi down" pops up
 HOLD=30                       # seconds a warning must keep showing before it pops up
 # Both are in seconds, not runs, so the bar's refresh interval can be changed freely.
@@ -116,9 +117,48 @@ state="" status=""
 get state state || down "no answer from the dashboard"
 get status status || status='{}'
 rm -f "$BACKOFF" "$FAILS"
+topoff=""
+if [[ ! -s $TOPOFF ]] || (( now - $(stat -c %Y "$TOPOFF" 2>/dev/null || echo 0) >= 60 )); then
+  _get topoff topoff && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$topoff" && (umask 077; printf '%s' "$topoff" > "$TOPOFF")
+fi
+topoff=$(cat "$TOPOFF" 2>/dev/null)
+jq -e 'type == "object"' >/dev/null 2>&1 <<<"$topoff" || topoff='{}'
 
-result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$status" '
+result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$status" --argjson o "$topoff" '
   def kw: if . >= 1000 then "\((. / 100 | round) / 10) kW" else "\(round) W" end;
+  def kwh: if . >= 10 then "\(. * 10 | round / 10)" else "\(. * 100 | round / 100)" end;
+  def dur: (. / 60 | round | if . < 1 then 1 else . end) as $m
+    | if $m < 60 then "\($m) min" else "\($m / 60 | floor) h\(if $m % 60 > 0 and $m < 600 then " \($m % 60) min" else "" end)" end;
+  def when:  # the further away, the rounder: 5 min, 15 min, then the hour (same as the dashboard)
+    (. - $now) as $ahead | (if $ahead < 10800 then 300 elif $ahead < 43200 then 900 else 3600 end) as $step
+    | ((. / $step | round) * $step) as $r
+    | ($r | strflocaltime("%Y-%m-%d")) as $d
+    | (if $d == ($now | strflocaltime("%Y-%m-%d")) then "" elif $d == ($now + 86400 | strflocaltime("%Y-%m-%d")) then "tomorrow "
+       else ($r | strflocaltime("%A ")) end) + ($r | strflocaltime("%-I:%M %p"));
+  # The battery top-off estimate (topoff.py on the Pi), a few short lines for the pop-up.
+  def topoff:
+    if ($o.ok // false) | not then empty
+    elif $o.full then "Top-off: battery full, \($o.capacity_kwh | kwh) kWh stored"
+    else
+      "Top-off: \($o.need_kwh | kwh) kWh to full (\($o.soc | round)% of \($o.capacity_kwh | kwh) kWh)",
+      (if $o.via == "grid" and $o.eta then "  On the grid charger: full ~\($o.eta | when) (\($o.eta - $now | dur))"
+       elif $o.via == "grid_auto" and $o.eta then
+         "  Sun will not catch up: \(if $o.low_soc then "down to ~\($o.low_soc)%, " else "" end)grid takes over ~\($o.grid_at | when)",
+         "  Then \($o.grid_rate_w | kw) from the grid: full ~\($o.eta | when)"
+       elif $o.eta then
+         "  Full ~\($o.eta | when) (\($o.eta - $now | dur)) with \(if $o.forecast then "the forecast sun" else "a typical recent day" end)",
+         (if $o.avg_rate_w then "  \($o.charge_h * 10 | round / 10) h of charging at \($o.avg_rate_w | kw) average" else empty end),
+         (if $o.low_soc and $o.low_at < $o.eta then "  Dips to ~\($o.low_soc)% around \($o.low_at | when) first" else empty end)
+       else "  \(if $o.forecast then "Forecast sun" else "Sun like recent days" end) will not fill it within 3 days\(if ($o.sun_left_kwh // 0) > 0.05 then " (today +\($o.sun_left_kwh | kwh) kWh)" else "" end)" end),
+      (if $o.via == "solar" and (($o.eta // null) == null or $o.eta - $now > 21600) then
+         ([ (if ($o.rate_w // 0) > 100 then "at \($o.rate_w | kw) now ~\($o.need_kwh * 3600000 / $o.rate_w | dur)" else empty end),
+            (if $o.grid_hours then "grid charger \($o.grid_rate_w | kw) ~\($o.grid_hours * 3600 | dur)" else empty end) ]
+          | select(length > 0) | join(" · ") | "  " + (.[0:1] | ascii_upcase) + .[1:])
+       else empty end),
+      (if $o.car_first then "  The car is charging and gets the sun first" else empty end),
+      (if $o.accuracy then "  Past estimates this far out: within ~\($o.accuracy.typical_min * 60 | dur) (\($o.accuracy.n) checked)"
+       else "  Still calibrating against real fills (\($o.fills // 0) seen)" end)
+    end;
   ($s.battery_soc // null) as $soc
   | ($s.pv_watts // 0) as $pv
   | ($s.battery_volts // 0) as $v
@@ -156,6 +196,7 @@ result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$statu
         (if $s.grid_active then "Grid: in use (\(($s.grid_import_watts // 0) | kw))" else "Grid: not used" end),
         (if ($st.charging // false) then "Car: charging \($st.amps // 0) A" else empty end),
         ($notes[]),
+        (if ($o.ok // false) and $age < 300 then "", topoff else empty end),
         (if $age > 120 then "Data is \($age / 60 | floor) min old (inverter quiet)" else empty end),
         "",
         "Updated \($now | strflocaltime("%-I:%M:%S %p"))"

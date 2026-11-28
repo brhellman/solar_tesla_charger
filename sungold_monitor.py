@@ -871,6 +871,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"lines": tail_lines(LOG_PATH, 120)})
         elif path == "/api/today":
             self._json({**history.today_summary(), "forecast": forecast.summary(), "topoff": topoff_now()})
+        elif path == "/api/topoff":  # the battery top-off estimate alone, for the desktop bar widget
+            self._json(topoff_now())
         elif path == "/api/day":
             day = _query_str(self.path, "day", date.today().isoformat())
             if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):

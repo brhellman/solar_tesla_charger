@@ -4,6 +4,11 @@
 Omarchy bar, and pops up a desktop notification when something is really wrong
 (car charging from the grid, inverter fault, charger stopped, Pi not answering).
 
+The pop-up also carries the battery top-off estimate from the dashboard's
+Today card: energy still needed, when it should be full and at what rate, and
+how close past estimates came (`/api/topoff`, fetched once a minute and kept in
+`~/.config/shed-solar/topoff.json` between runs).
+
 It stays quiet through network switches: each request retries once, "Pi down"
 needs 60 s without an answer, other warnings must keep showing for 30 s, and a
 warning that clears and comes back within 30 minutes does not pop up again.

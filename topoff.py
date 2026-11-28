@@ -10,11 +10,16 @@ losses       what the inverter keeps for itself: a + b x PV by day (fitted), a f
              idle by night (median). Battery in = PV - load - losses.
 load         the shed's own load by hour of day (median of the last week, the car
              left out), blended with what it draws right now for the next hours.
-sun          forecast.solar, times a per-hour correction learned from how the
-             forecast compared with the panels over the last two weeks. Without a
-             forecast, the median of the last two weeks by hour. Either way, today's
-             remainder is scaled by how today has gone so far. Slots where a full
-             battery throttled the panels are left out of all of it.
+sun          real data first, the forecast as the fallback. A clear-sky model of the
+             array (sun position, tilt, azimuth), scaled to the panels' best real
+             output, says how clear it is right now from the last quarter hour of PV.
+             That nowcast hands over to the baseline (forecast.solar times a learned
+             per-hour correction, or without a forecast the median recent day, scaled
+             by how today has gone so far) over a handover time learned by replaying
+             two weeks of history and keeping the one that predicted the panels best.
+             Slots where a full battery throttled the panels are left out of all of it.
+             The estimate also says when it would be full if this sun holds, and if
+             it fades to the forecast.
 grid         the inverter's grid charger rate, and the SOC it switches to the grid at,
              from the times it did; the simulation switches over the same way.
 taper        minutes from 98 % to full, from real fills.
@@ -34,7 +39,7 @@ import math
 import sqlite3
 import statistics
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import forecast
@@ -163,6 +168,8 @@ def learn(config: dict[str, Any], now: float | None = None) -> dict[str, Any]:
         model.update(_losses(rows))
         model.update(_load_profile(rows, now))
         model.update(_pv(rows, fc_days, now))
+        model.update(_clear_scale(rows, config))
+        model.update(_persistence(rows, config, model, fc_days, now))
         model.update(_grid(rows))
         model.update(_taper(rows))
         full_times = fills(rows)
@@ -366,31 +373,224 @@ def model(config: dict[str, Any], now: float | None = None, max_age: float = 2 *
 # ---------------------------------------------------------------- the estimate
 
 
-def _today_ratio(m: dict[str, Any], watts: list[list[float]], now: float) -> float:
-    """How today's sun is going against what was expected for it so far (1.0 = as expected)."""
-    if not history.DB_PATH.exists():
-        return 1.0
-    midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    with history._connect(readonly=True) as conn:
-        rows = _rows(conn, midnight, now)
-    a = f = 0.0
-    for r in rows:
-        if r["soc"] is None or r["soc"] >= THROTTLE_SOC:
-            continue
-        exp = _expected_pv(m, watts, r["t"] + r["secs"] / 2, r["hour"])
-        a += r["pv"] * r["secs"] / 3600
-        f += exp * r["secs"] / 3600
-    if f < 50:
-        return 1.0
-    weight = f / (f + 1500)  # an hour of decent sun before today's own ratio counts for much
-    return min(max(1 + (a / f - 1) * weight, 0.2), 2.0)
+# ---------------------------------------------------------------- the sun: clear sky, forecast, now
 
 
-def _expected_pv(m: dict[str, Any], watts: list[list[float]], t: float, hour: int) -> float:
+def sun_position(lat: float, lon: float, t: float) -> tuple[float, float]:
+    """(elevation, azimuth) in degrees, azimuth from north clockwise (NOAA approximation)."""
+    stamp = datetime.fromtimestamp(t, tz=timezone.utc)
+    minutes = stamp.hour * 60 + stamp.minute + stamp.second / 60
+    gamma = 2 * math.pi / 365 * (stamp.timetuple().tm_yday - 1 + (stamp.hour - 12) / 24)
+    eqtime = 229.18 * (0.000075 + 0.001868 * math.cos(gamma) - 0.032077 * math.sin(gamma)
+                       - 0.014615 * math.cos(2 * gamma) - 0.040849 * math.sin(2 * gamma))
+    decl = (0.006918 - 0.399912 * math.cos(gamma) + 0.070257 * math.sin(gamma) - 0.006758 * math.cos(2 * gamma)
+            + 0.000907 * math.sin(2 * gamma) - 0.002697 * math.cos(3 * gamma) + 0.00148 * math.sin(3 * gamma))
+    ha = math.radians((minutes + eqtime + 4 * lon) / 4 - 180)
+    phi = math.radians(lat)
+    cos_zen = max(-1.0, min(1.0, math.sin(phi) * math.sin(decl) + math.cos(phi) * math.cos(decl) * math.cos(ha)))
+    az = (math.degrees(math.atan2(math.sin(ha), math.cos(ha) * math.sin(phi) - math.tan(decl) * math.cos(phi))) + 180) % 360
+    return 90 - math.degrees(math.acos(cos_zen)), az
+
+
+def clear_sky(config: dict[str, Any], t: float) -> float:
+    """What the array would make at t under a clear sky, before the learned scale: the sun's
+    beam on each panel plane through the air mass, plus a little diffuse light. 0 at night."""
+    site = config.get("site", {})
+    lat, lon = float(site.get("latitude") or 0), float(site.get("longitude") or 0)
+    if abs(lat) < 0.01 and abs(lon) < 0.01:
+        return 0.0
+    elev, az = sun_position(lat, lon, t)
+    if elev <= 1:
+        return 0.0
+    e = math.radians(elev)
+    air_mass = 1 / (math.sin(e) + 0.50572 * (elev + 6.07995) ** -1.6364)
+    beam = 1353 * 0.7 ** (air_mass ** 0.678)
+    total = 0.0
+    for tilt, az_fs, kwp in forecast.planes(config):  # forecast.solar azimuth: 0 = south
+        tl = math.radians(tilt)
+        cos_inc = math.sin(e) * math.cos(tl) + math.cos(e) * math.sin(tl) * math.cos(math.radians(az - (az_fs + 180)))
+        total += kwp * (beam * max(cos_inc, 0.0) + 0.1 * beam * (1 + math.cos(tl)) / 2)
+    return total
+
+
+def _baseline(m: dict[str, Any], watts: list[list[float]], t: float, hour: int) -> float:
+    """The sun expected at t before looking at today: forecast x learned correction, else the typical recent day."""
     f = interp(watts, t) if watts else None
     if f is not None:
         return f * (m.get("pv_ratio_by_hour") or [1.0] * 24)[hour]
     return float((m.get("pv_typical") or [0] * 24)[hour])
+
+
+def _today_adj(actual: float, expected: float, sun_hours: float) -> float:
+    """Today against its baseline so far, trusted more with every hour of daylight seen (1.0 = as expected)."""
+    if expected < 20 or sun_hours <= 0:
+        return 1.0
+    weight = sun_hours / (sun_hours + 1.5)
+    return min(max(1 + (actual / expected - 1) * weight, 0.1), 5.0)
+
+
+def _clear_scale(rows: list[dict[str, Any]], config: dict[str, Any]) -> dict[str, Any]:
+    """How the panels' best real output compares with the clear-sky model: 95th percentile of
+    PV / clear sky over fair slots, which takes in panel derating, dirt and shade."""
+    ratios = []
+    for r in rows:
+        if r["soc"] is None or r["soc"] >= THROTTLE_SOC:
+            continue
+        cs = clear_sky(config, r["t"] + r["secs"] / 2)
+        if cs > 200:
+            ratios.append(r["pv"] / cs)
+    scale = min(max(_quantile(ratios, 0.95), 0.3), 1.3) if len(ratios) >= 60 else 0.8
+    return {"clear_scale": round(scale, 3), "clear_samples": len(ratios)}
+
+
+TAUS = (0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, math.inf)  # hours; 0 = forecast only, inf = "the sun now holds"
+
+
+def _persistence(rows: list[dict[str, Any]], config: dict[str, Any], m: dict[str, Any],
+                 fc_days: dict[str, list[list[float]]], now: float) -> dict[str, Any]:
+    """Learn how long the sun right now says more than the forecast does. Replays the last two weeks:
+    from every half hour of daylight, predicts the next 6 hours for each handover time and keeps the
+    one that came closest to what the panels really made."""
+    by_t = {r["t"]: r for r in rows}
+    scale = float(m.get("clear_scale") or 0.8)
+    fair = lambda r: r is not None and r["soc"] is not None and r["soc"] < THROTTLE_SOC  # noqa: E731
+    cs_cache: dict[int, float] = {}
+
+    def cs(t: int) -> float:
+        if t not in cs_cache:
+            cs_cache[t] = scale * clear_sky(config, t + 150)
+        return cs_cache[t]
+
+    def base(r: dict[str, Any]) -> float:
+        return _baseline(m, fc_days.get(datetime.fromtimestamp(r["t"]).date().isoformat()) or [], r["t"] + r["secs"] / 2, r["hour"])
+
+    err = {tau: 0.0 for tau in TAUS}
+    origins = 0
+    day_sums: dict[str, list[float]] = {}  # day -> [actual Wh, baseline Wh, sun hours] so far, for the today adjustment
+    for r in rows:
+        day = datetime.fromtimestamp(r["t"]).date().isoformat()
+        sums = day_sums.setdefault(day, [0.0, 0.0, 0.0])
+        if fair(r) and cs(r["t"]) > 0:
+            sums[0] += r["pv"] * r["secs"] / 3600
+            sums[1] += base(r) * r["secs"] / 3600
+            sums[2] += r["secs"] / 3600 if cs(r["t"]) > 150 else 0.0
+        if r["t"] < now - 14 * 86400 or r["t"] % 1800 or not fair(r) or cs(r["t"]) < 150:
+            continue
+        recent = [x for x in (by_t.get(r["t"] - 600), by_t.get(r["t"] - 300), r) if fair(x)]
+        kt = min(sum(x["pv"] for x in recent) / sum(max(cs(x["t"]), 1.0) for x in recent), 1.2)
+        adj = _today_adj(*sums)
+        scored = False
+        for j in range(3, 73, 3):
+            x = by_t.get(r["t"] + j * 300)
+            if not fair(x) or cs(x["t"]) <= 0 or datetime.fromtimestamp(x["t"]).date().isoformat() != day:
+                continue
+            h = j * 300 / 3600
+            b = base(x) * (1 + (adj - 1) * math.exp(-h / 3))
+            now_pv = cs(x["t"]) * kt
+            for tau in TAUS:
+                w = 0.0 if tau == 0 else 1.0 if tau == math.inf else math.exp(-h / tau)
+                err[tau] += abs(w * now_pv + (1 - w) * b - x["pv"])
+            scored = True
+        origins += scored
+    out: dict[str, Any] = {"nowcast_origins": origins}
+    if origins < 40:
+        out["persistence_h"] = 1.5
+        return out
+    best = min(TAUS, key=lambda tau: err[tau])
+    out["persistence_h"] = 99.0 if best == math.inf else best
+    # How much better the blend predicted than the forecast alone (1.0 = no better), for the record.
+    out["nowcast_gain"] = round(err[0.0] / err[best], 2) if err[best] else 1.0
+    return out
+
+
+def _sun_now(config: dict[str, Any], m: dict[str, Any], watts: list[list[float]], state: dict[str, Any], now: float) -> dict[str, Any]:
+    """Today's rows and the live reading: how today has gone against its baseline, and how clear it is right now."""
+    rows: list[dict[str, Any]] = []
+    if history.DB_PATH.exists():
+        midnight = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with history._connect(readonly=True) as conn:
+            rows = _rows(conn, midnight, now)
+    scale = float(m.get("clear_scale") or 0.8)
+    actual = expected = sun_h = 0.0
+    for r in rows:
+        if r["soc"] is None or r["soc"] >= THROTTLE_SOC:
+            continue
+        mid = r["t"] + r["secs"] / 2
+        if clear_sky(config, mid) <= 0:
+            continue
+        actual += r["pv"] * r["secs"] / 3600
+        expected += _baseline(m, watts, mid, r["hour"]) * r["secs"] / 3600
+        sun_h += r["secs"] / 3600 if scale * clear_sky(config, mid) > 150 else 0.0
+    out: dict[str, Any] = {"adj": _today_adj(actual, expected, sun_h), "kt": None}
+    soc = state.get("battery_soc")
+    cs_now = scale * clear_sky(config, now)
+    pv_now = state.get("pv_watts")
+    if pv_now is not None and cs_now > 100 and soc is not None and float(soc) < THROTTLE_SOC:
+        # The last quarter hour and this reading, so one bright or dark minute does not swing it.
+        recent = [r["pv"] for r in rows if r["t"] >= now - 900 and r["soc"] is not None and r["soc"] < THROTTLE_SOC] + [float(pv_now)]
+        out["kt"] = min(sum(recent) / len(recent) / cs_now, 1.2)
+    out.update(pv_now=float(pv_now or 0), clear_now=cs_now, base_now=_baseline(m, watts, now, datetime.fromtimestamp(now).hour) * out["adj"])
+    return out
+
+
+# ---------------------------------------------------------------- the estimate
+
+
+def _simulate(p: dict[str, Any], mode: str) -> dict[str, Any]:
+    """Step the battery forward. mode: "best" (the sun now handing over to the forecast at the learned
+    rate), "holds" (this sun lasts the rest of today) or "fades" (the corrected forecast from now on)."""
+    m, now, k = p["m"], p["now"], p["k"]
+    a, b, idle_night = float(m.get("loss_a", 60)), float(m.get("loss_b", 0.08)), float(m.get("loss_night", 50))
+    tau = float(m.get("persistence_h") or 1.5)
+    kt, adj = p["sun"]["kt"], p["sun"]["adj"]
+    loads = m.get("load_by_hour") or [p["load_now"]] * 24
+    start_soc, grid_rate = m.get("grid_start_soc"), p["grid_rate"]
+    energy, full = p["soc"] * p["k"], FULL_SOC * k
+    via = "grid" if p["grid_now"] else "solar"
+    low = (p["soc"], now)
+    charge_h = sun_left = 0.0
+    eta = grid_at = None
+    t = now
+    while t < now + HORIZON:
+        mid = t + STEP / 2
+        hour = datetime.fromtimestamp(mid).hour
+        today = mid < p["midnight"]
+        if via != "solar":
+            # On the grid charger: what it does now for the first half hour, then its learned rate.
+            net = p["live"] if (p["grid_now"] and mid - now < 1800) or not grid_rate else grid_rate
+        else:
+            h = (mid - now) / 3600
+            pv = _baseline(m, p["watts"], mid, hour)
+            if today and mode != "fades":  # today so far says something about the rest of today, less as the hours pass
+                pv *= 1 + (adj - 1) * math.exp(-h / 3)
+            if kt is not None and today and mode != "fades":
+                w = 1.0 if mode == "holds" else math.exp(-h / tau)
+                pv = w * kt * p["scale"] * clear_sky(p["config"], mid) + (1 - w) * pv
+            pv = min(pv, p["array_cap"])
+            load = loads[hour] + (p["load_now"] - loads[hour]) * math.exp(-h)
+            car = p["car_w"] if p["car_w"] and pv - a - b * pv - load >= p["keep"] else 0.0  # the car takes the sun while it lasts
+            net = pv - (a + b * pv if pv > 5 else idle_night) - load - car
+            if net > 0:
+                net *= p["gain"]
+                if today:
+                    sun_left += net * STEP / 3600
+            blend = max(0.0, 1 - (mid - now) / 900)  # the next quarter hour leans on what the battery does now
+            net = blend * p["live"] + (1 - blend) * net
+        net = min(net, p["max_charge"])
+        if energy >= 98 * k:
+            net = min(net, p["taper_cap"])
+        energy = max(0.0, energy + net * STEP / 3600)
+        if net > 50:
+            charge_h += STEP / 3600
+        t += STEP
+        if energy / k < low[0]:
+            low = (energy / k, t)
+        if via == "solar" and start_soc is not None and grid_rate and energy / k <= start_soc:
+            via, grid_at = "grid_auto", t  # the inverter switches to the grid and charges, as it has before
+        if energy >= full:
+            eta = t
+            break
+    return {"eta": eta, "via": via, "charge_h": charge_h, "grid_at": grid_at, "sun_left": sun_left, "low": low}
 
 
 def estimate(state: dict[str, Any], status: dict[str, Any], config: dict[str, Any], now: float | None = None,
@@ -415,67 +615,34 @@ def estimate(state: dict[str, Any], status: dict[str, Any], config: dict[str, An
     volts = float(state.get("battery_volts") or 0)
     live = float(state["charge_watts"]) if state.get("charge_watts") is not None else float(state.get("battery_charge_amps") or 0) * volts
     live -= float(state.get("battery_discharge_amps") or 0) * volts
-    out["rate_w"] = round(live)
     car_w = float(status.get("car_watts") or 0) if status.get("charging") else 0.0
-    load_now = max(0.0, float(state.get("load_watts") or 0) - car_w)
-    grid_now = bool(state.get("grid_active")) and live > 300
     grid_rate = float(m.get("grid_rate") or 0) or None
-    max_charge = float(m.get("max_charge") or 0) or k * 100 / 2  # 0.5 C without history
-    taper_cap = 2 * k / (float(m.get("taper_minutes") or 20) / 60)  # the last 2 % take the learned taper time
-    keep = float(status.get("keep_watts") or 480)
-    gain = float(m.get("gain") or 1.0)
-    array_cap = array_watts(config) * 0.95
-    ratio_today = _today_ratio(m, watts, now)
-    out["sun_today_ratio"] = round(ratio_today, 2)
-    loads = m.get("load_by_hour") or [load_now] * 24
-    a, b, idle_night = float(m.get("loss_a", 60)), float(m.get("loss_b", 0.08)), float(m.get("loss_night", 50))
-    start_soc = m.get("grid_start_soc")
-    midnight_tomorrow = (datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
-
-    energy, full = soc * k, FULL_SOC * k
-    via = "grid" if grid_now else "solar"
-    low = (soc, now)
-    charge_h = sun_left = 0.0
-    eta = grid_at = None
-    t = now
-    while t < now + HORIZON:
-        mid = t + STEP / 2
-        hour = datetime.fromtimestamp(mid).hour
-        if via != "solar":
-            # On the grid charger: what it does now for the first half hour, then its learned rate.
-            net = live if (grid_now and mid - now < 1800) or not grid_rate else grid_rate
-        else:
-            pv = _expected_pv(m, watts, mid, hour)
-            if mid < midnight_tomorrow:  # weather now says something about the rest of today, less as the hours pass
-                pv *= 1 + (ratio_today - 1) * math.exp(-(mid - now) / (3 * 3600))
-            pv = min(pv, array_cap)
-            fade = math.exp(-(mid - now) / 3600)
-            load = loads[hour] + (load_now - loads[hour]) * fade
-            car = car_w if car_w and pv - a - b * pv - load >= keep else 0.0  # the car takes the sun while it lasts
-            net = pv - (a + b * pv if pv > 5 else idle_night) - load - car
-            if net > 0:
-                net *= gain
-                if mid < midnight_tomorrow:
-                    sun_left += net * STEP / 3600
-            blend = max(0.0, 1 - (mid - now) / 1800)  # the next half hour leans on what the battery does now
-            net = blend * live + (1 - blend) * net
-        net = min(net, max_charge)
-        if energy >= 98 * k:
-            net = min(net, taper_cap)
-        energy = max(0.0, energy + net * STEP / 3600)
-        if net > 50:
-            charge_h += STEP / 3600
-        t += STEP
-        if energy / k < low[0]:
-            low = (energy / k, t)
-        if via == "solar" and start_soc is not None and grid_rate and energy / k <= start_soc:
-            via, grid_at = "grid_auto", t  # the inverter switches to the grid and charges, as it has before
-        if energy >= full:
-            eta = t
-            break
-    out.update(eta=round(eta) if eta else None, via=via, charge_h=round(charge_h, 2), grid_at=round(grid_at) if grid_at else None,
-               sun_left_kwh=round(sun_left / 1000, 2), grid_rate_w=round(grid_rate) if grid_rate else None,
-               car_first=bool(car_w))
+    sun = _sun_now(config, m, watts, state, now)
+    p = {
+        "m": m, "now": now, "k": k, "soc": soc, "watts": watts, "config": config, "live": live, "car_w": car_w,
+        "load_now": max(0.0, float(state.get("load_watts") or 0) - car_w),
+        "grid_now": bool(state.get("grid_active")) and live > 300, "grid_rate": grid_rate,
+        "max_charge": float(m.get("max_charge") or 0) or k * 100 / 2,  # 0.5 C without history
+        "taper_cap": 2 * k / (float(m.get("taper_minutes") or 20) / 60),  # the last 2 % take the learned taper time
+        "keep": float(status.get("keep_watts") or 480), "gain": float(m.get("gain") or 1.0),
+        "array_cap": array_watts(config) * 0.95, "scale": float(m.get("clear_scale") or 0.8), "sun": sun,
+        "midnight": (datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp(),
+    }
+    best = _simulate(p, "best")
+    eta, via, charge_h = best["eta"], best["via"], best["charge_h"]
+    out.update(rate_w=round(live), eta=round(eta) if eta else None, via=via, charge_h=round(charge_h, 2),
+               grid_at=round(best["grid_at"]) if best["grid_at"] else None, sun_left_kwh=round(best["sun_left"] / 1000, 2),
+               grid_rate_w=round(grid_rate) if grid_rate else None, car_first=bool(car_w),
+               sun_today_ratio=round(sun["adj"], 2), pv_now=round(sun["pv_now"]), pv_expected_now=round(sun["base_now"]),
+               persistence_h=m.get("persistence_h"))
+    if sun["kt"] is not None:
+        out["clearness"] = round(sun["kt"], 2)
+        if via == "solar":
+            # The two ends of the weather: this sun lasting all afternoon, and the forecast taking over now.
+            holds, fades = _simulate(p, "holds"), _simulate(p, "fades")
+            out["eta_holds"] = round(holds["eta"]) if holds["eta"] and holds["via"] == "solar" else None
+            out["eta_fades"] = round(fades["eta"]) if fades["eta"] and fades["via"] == "solar" else None
+    low = best["low"]
     if low[0] < soc - 1:
         out.update(low_soc=round(low[0]), low_at=round(low[1]))
     if eta:  # how close earlier estimates this far ahead came, once there are some

@@ -68,7 +68,12 @@ The Today card on the Live tab opens with how much energy the shed battery still
 - **Capacity**: watt-hours per SOC point, from charging stretches. This is the bank as the inverter's SOC sees it, aging included.
 - **Losses**: the inverter's own draw, fitted as a + b × PV by day and taken as a flat median at night.
 - **Load**: the shed's load by hour of day (trimmed mean of the last week, car left out), blended with what it draws right now.
-- **Sun**: the forecast times a per-hour correction learned from how the forecast compared with the panels over two weeks. Without a forecast it uses the median recent day. Either way, today's remainder is scaled by how today has gone so far. Slots where a full battery throttled the panels are left out.
+- **Sun**: real readings first, the forecast as the fallback.
+  - **Nowcast.** A clear-sky model of the array (sun position, tilt and azimuth, scaled to the panels' best real output) gives how clear it is right now, from the last quarter hour of PV.
+  - **Baseline.** The forecast times a per-hour correction learned from how it compared with the panels. Without a forecast it uses the median recent day. Either way, today's remainder is scaled by how today has gone so far.
+  - **Handover.** The nowcast hands over to the baseline over a time learned by replaying two weeks of history: each handover time is tried and the one that predicted the real panels best is kept.
+  - **What the card shows.** When the panels and the forecast disagree, the card says so, and gives the fill time if this sun holds and if it fades to the forecast.
+  - Slots where a full battery throttled the panels are left out.
 - **Grid charger**: its rate, and the SOC it switches over at, from the times it ran.
 - **Taper**: the minutes from 98 % to full, from real fills.
 

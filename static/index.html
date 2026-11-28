@@ -751,7 +751,7 @@ function topoffLine(o) {
     const days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000);
     return (days === 0 ? '' : days === 1 ? 'tomorrow ' : d.toLocaleDateString([], {weekday: 'long'}) + ' ') + hhmm(r);
   };
-  const sun = o.forecast ? 'the forecast sun' : 'a typical recent day';
+  const sun = o.clearness != null ? 'the sun as it is now' + (o.forecast ? ', easing toward the forecast,' : '') : o.forecast ? 'the forecast sun' : 'a typical recent day';
   let s = '<b>' + kwh(o.need_kwh) + ' kWh</b> to top off the battery (' + Math.round(o.soc) + ' % of ' + cap + '). ';
   s += o.rate_w > 30 ? 'Charging at ' + pw(o.rate_w) + ' now' : o.rate_w < -30 ? 'Discharging ' + pw(o.rate_w) + ' now' : 'Holding steady now';
   if (o.via === 'grid' && o.eta) {
@@ -771,8 +771,14 @@ function topoffLine(o) {
   if (o.via === 'solar' && o.grid_hours && (!o.eta || o.eta - now > 6 * 3600)) s += ' The grid charger (' + pw(o.grid_rate_w) + ') would take about ' + dur(o.grid_hours * 3600) + '.';
   if (o.car_first) s += ' The car is charging and gets the sun first while it lasts.';
   const notes = [];
-  if (o.forecast && o.sun_today_ratio && Math.abs(o.sun_today_ratio - 1) >= 0.2 && o.eta && o.eta - now < 12 * 3600)
-    notes.push('Today\u2019s sun is running ' + Math.round(Math.abs(o.sun_today_ratio - 1) * 100) + ' % ' + (o.sun_today_ratio < 1 ? 'below' : 'above') + ' what was expected, and the estimate allows for it.');
+  // Say what the panels really do when it is not what was expected, and what each way the weather goes would mean.
+  if (o.clearness != null && Math.abs(o.pv_now - o.pv_expected_now) >= Math.max(150, 0.3 * o.pv_expected_now))
+    notes.push('Panels at ' + pw(o.pv_now) + ' now against ' + pw(o.pv_expected_now) + ' expected' + (o.forecast ? ' from the forecast' : '') +
+      '; the estimate trusts the real sun for about ' + (o.persistence_h >= 24 ? 'the rest of the day' : dur(o.persistence_h * 3600)) + ', the handover that predicted these panels best on past days.');
+  if (o.via === 'solar' && ('eta_holds' in o || 'eta_fades' in o)) {
+    const say = t => t ? when(t) : 'not today', differ = t => !t !== !o.eta || (t && Math.abs(t - o.eta) > 1200);
+    if (differ(o.eta_holds) || differ(o.eta_fades)) notes.push('If this sun holds: ' + say(o.eta_holds) + '. If it fades to the forecast: ' + say(o.eta_fades) + '.');
+  }
   if (o.accuracy) notes.push('Estimates this far ahead have landed within about ' + dur(o.accuracy.typical_min * 60) + ' (median of ' + o.accuracy.n + ' checked against real fills).');
   else notes.push('Still calibrating: it checks each estimate against the real fill and tightens with every one (' + (o.fills || 0) + ' fills in the history so far).');
   return s + '<small>' + notes.join(' ') + '</small>';

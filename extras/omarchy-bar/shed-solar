@@ -146,7 +146,7 @@ result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$statu
          "  Sun will not catch up: \(if $o.low_soc then "down to ~\($o.low_soc)%, " else "" end)grid takes over ~\($o.grid_at | when)",
          "  Then \($o.grid_rate_w | kw) from the grid: full ~\($o.eta | when)"
        elif $o.eta then
-         "  Full ~\($o.eta | when) (\($o.eta - $now | dur)) with \(if $o.forecast then "the forecast sun" else "a typical recent day" end)",
+         "  Full ~\($o.eta | when) (\($o.eta - $now | dur)) with \(if $o.clearness != null then "the sun as it is now" elif $o.forecast then "the forecast sun" else "a typical recent day" end)",
          (if $o.avg_rate_w then "  \($o.charge_h * 10 | round / 10) h of charging at \($o.avg_rate_w | kw) average" else empty end),
          (if $o.low_soc and $o.low_at < $o.eta then "  Dips to ~\($o.low_soc)% around \($o.low_at | when) first" else empty end)
        else "  \(if $o.forecast then "Forecast sun" else "Sun like recent days" end) will not fill it within 3 days\(if ($o.sun_left_kwh // 0) > 0.05 then " (today +\($o.sun_left_kwh | kwh) kWh)" else "" end)" end),
@@ -154,6 +154,16 @@ result=$(jq -n -c --argjson now "$now" --argjson s "$state" --argjson st "$statu
          ([ (if ($o.rate_w // 0) > 100 then "at \($o.rate_w | kw) now ~\($o.need_kwh * 3600000 / $o.rate_w | dur)" else empty end),
             (if $o.grid_hours then "grid charger \($o.grid_rate_w | kw) ~\($o.grid_hours * 3600 | dur)" else empty end) ]
           | select(length > 0) | join(" · ") | "  " + (.[0:1] | ascii_upcase) + .[1:])
+       else empty end),
+      # What the panels really do when it is not what was expected, and both ways the weather could go.
+      (if $o.clearness != null and ((($o.pv_now // 0) - ($o.pv_expected_now // 0)) | fabs) >= ([150, 0.3 * ($o.pv_expected_now // 0)] | max)
+       then "  Sun now \($o.pv_now | kw) vs \($o.pv_expected_now | kw) expected; trusting the real sun ~\(if $o.persistence_h >= 24 then "all day" else ($o.persistence_h * 3600 | dur) end)"
+       else empty end),
+      (if $o.via == "solar" and ($o | has("eta_holds") or has("eta_fades")) then
+         def say: if . then when else "not today" end;
+         def differ: ((. == null) != ($o.eta == null)) or (. != null and $o.eta != null and ((. - $o.eta) | fabs) > 1200);
+         if ($o.eta_holds | differ) or ($o.eta_fades | differ)
+         then "  If it holds: \($o.eta_holds | say) · if it fades to forecast: \($o.eta_fades | say)" else empty end
        else empty end),
       (if $o.car_first then "  The car is charging and gets the sun first" else empty end),
       (if $o.accuracy then "  Past estimates this far out: within ~\($o.accuracy.typical_min * 60 | dur) (\($o.accuracy.n) checked)"

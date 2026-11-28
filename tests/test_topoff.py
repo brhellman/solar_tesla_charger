@@ -45,18 +45,19 @@ def sun(t: float, factor: float) -> float:
     return max(0.0, math.sin(math.pi * (hour - 7) / 10)) * PEAK * factor if 7 <= hour <= 17 else 0.0
 
 
-def make_history(days: int = 14, soc: float = 50.0) -> float:
+def make_history(days: int = 14, soc: float = 50.0, sunfn=None, weather=None) -> float:
     """Write `days` of 5-minute rows; returns the time after the last row."""
     history.DB_PATH.unlink(missing_ok=True)
     for extra in ("-wal", "-shm"):
         Path(str(history.DB_PATH) + extra).unlink(missing_ok=True)
     history._schema_ready.clear()
-    weather = [1.0, 0.05, 0.05, 0.05, 0.05, 0.9, 0.5]  # a cloudy stretch, so the grid charger runs
+    weather = weather or [1.0, 0.05, 0.05, 0.05, 0.05, 0.9, 0.5]  # a cloudy stretch, so the grid charger runs
+    sunfn = sunfn or sun
     rows, grid = [], False
     t = DAY0
     while t < DAY0 + days * 86400:
         mid = t + 150
-        pv = sun(mid, weather[int((t - DAY0) // 86400) % len(weather)])
+        pv = sunfn(mid, weather[int((t - DAY0) // 86400) % len(weather)])
         if soc <= GRID_AT:
             grid = True
         if grid:
@@ -181,6 +182,44 @@ def test_tick_records_every_15_minutes() -> None:
         n = conn.execute("SELECT COUNT(*) FROM topoff WHERE t >= ?", (int(end),)).fetchone()[0]
     assert n == 4, n
     assert topoff.MODEL_PATH.exists()
+
+
+SITE = dict(CONFIG, site=dict(CONFIG["site"], latitude=40.0, longitude=-75.0))
+
+
+def real_sun(t: float, factor: float) -> float:
+    """PV that follows the sun's real path over the site, for the nowcast checks."""
+    return topoff.clear_sky(SITE, t) * 0.9 * factor
+
+
+def test_sun_geometry() -> None:
+    noon = datetime(2026, 11, 28, 16, 48, tzinfo=topoff.timezone.utc).timestamp()  # solar noon at 75 degrees west, late November
+    elev, az = topoff.sun_position(40.0, -75.0, noon)
+    assert abs(elev - 28.7) < 1.5 and abs(az - 180) < 5, (elev, az)
+    morning = datetime(2026, 11, 28, 14, 0, tzinfo=topoff.timezone.utc).timestamp()
+    assert topoff.sun_position(40.0, -75.0, morning)[1] < 150  # 9 AM: the sun is in the southeast
+    night = datetime(2026, 11, 28, 5, 0, tzinfo=topoff.timezone.utc).timestamp()
+    assert topoff.sun_position(40.0, -75.0, night)[0] < 0 and topoff.clear_sky(SITE, night) == 0.0
+    assert topoff.clear_sky(SITE, noon) > 1000  # 2.4 kW south at 35 degrees, clear November noon
+
+
+def test_nowcast_learns_and_follows_the_real_sun() -> None:
+    """Days here keep their weather all day, so the sun right now is the best guess for hours, and the
+    learner has to find that. Then on a bright day against a dim baseline, the estimate must follow the panels."""
+    end = make_history(sunfn=real_sun, weather=[1.0, 0.2, 0.9, 0.15, 0.3, 1.0, 0.25])
+    m = topoff.learn(SITE, end)
+    assert 0.8 < m["clear_scale"] < 1.0, m["clear_scale"]  # the made-up panels make 90 % of clear sky
+    assert m["persistence_h"] >= 3 and m["nowcast_gain"] > 1.2, (m["persistence_h"], m.get("nowcast_gain"))
+    now = end + 10 * 3600  # 10 AM; the baseline is the median day, which is dim
+    pv = real_sun(now, 1.0)
+    net = pv - LOSS_A - LOSS_B * pv - LOAD
+    est = topoff.estimate(dict(state(70, net, now), pv_watts=pv), {}, SITE, now, m, [])
+    assert est["clearness"] > 0.8 and est["pv_now"] > 2 * est["pv_expected_now"], est
+    assert est["eta"] and (est["eta_fades"] is None or est["eta_fades"] > est["eta"]), est
+    assert est["eta_holds"] and est["eta_holds"] <= est["eta"], est
+    # Near full the panels are throttled to the load, so they say nothing about the sky: no nowcast.
+    est = topoff.estimate(dict(state(98, 50, now), pv_watts=200), {}, SITE, now, m, [])
+    assert "clearness" not in est
 
 
 if __name__ == "__main__":

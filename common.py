@@ -54,6 +54,7 @@ SETTINGS_PATH = HERE / "settings.json"
 PAUSE_PATH = HERE / "DISABLED"
 RESTART_MARK_PATH = HERE / "RESTARTING"  # dashboard/update.sh: "the charger comes right back, leave the car charging"
 CHECK_CAR_PATH = HERE / "CHECK_CAR"  # dashboard: "ask the car what it is doing on the next loop"
+CHECK_ZERO_PATH = HERE / "CHECK_ZERO"  # dashboard: "test the car Pi link now" (plain ssh, the car is not touched)
 FAST_PATH = HERE / "FAST_CHARGE"  # dashboard: "charge as fast as the plug allows, grid or not", until full or unplugged
 VERSION_PATH = HERE / "VERSION"  # written by update.sh / prepare_card.sh from git
 
@@ -82,10 +83,10 @@ def fast_floor_soc() -> int:
 
 
 def markers_signature() -> tuple[Any, ...]:
-    """What the dashboard's buttons leave behind (pause, fast charge, check car): the charger loop
+    """What the dashboard's buttons leave behind (pause, fast charge, check car, retry the car Pi): the charger loop
     wakes early when this changes, so a button acts within a second instead of a whole loop."""
     out = []
-    for path in (PAUSE_PATH, FAST_PATH, CHECK_CAR_PATH):
+    for path in (PAUSE_PATH, FAST_PATH, CHECK_CAR_PATH, CHECK_ZERO_PATH):
         try:
             out.append(path.stat().st_mtime_ns)
         except OSError:

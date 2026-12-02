@@ -24,6 +24,7 @@ forecast.json
 topoff_model.json
 RESTARTING
 CHECK_CAR
+CHECK_ZERO
 settings.json
 controller_state.json
 DISABLED

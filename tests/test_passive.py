@@ -135,6 +135,47 @@ def test_heartbeat_arms_only_while_a_session_runs() -> None:
     print("test_heartbeat_arms_only_while_a_session_runs: ok")
 
 
+def test_car_pi_link_is_retested_while_marked_down() -> None:
+    """Idle, nothing else goes to the car Pi, so a link marked down is tested on its own every
+    ZERO_RETRY_SECONDS, and at once when the dashboard's Retry leaves its marker."""
+    marker = charger.CHECK_ZERO_PATH
+    charger.CHECK_ZERO_PATH = Path(charger.CHECK_CAR_PATH).parent / "CHECK_ZERO"
+    try:
+        c = controller(charging=False, amps=0)
+        c.config = {**c.config, "tesla_api": {**c.config["tesla_api"], "backend": "ble", "ble": {"ssh_host": "pi@car", "key_file": "/k.pem"}}}
+        up = [False]
+        beats = []
+
+        def beat():
+            beats.append(1)
+            if not up[0]:
+                raise charger.CarPiOffline("Connection timed out")
+        c.tesla.heartbeat = beat
+        c._heartbeat(NOON)
+        assert c.state.car_note.startswith("zero offline") and len(beats) == 1, c.state.car_note
+        c._heartbeat(NOON + 60)
+        assert len(beats) == 1  # no retry storm
+        up[0] = True
+        c._heartbeat(NOON + charger.ZERO_RETRY_SECONDS)
+        assert len(beats) == 2 and c.state.car_note == "", c.state.car_note  # back on its own: warning gone
+        c._heartbeat(NOON + 2 * charger.ZERO_RETRY_SECONDS)
+        assert len(beats) == 2  # link up and idle: quiet again
+        # Retry from the dashboard: tested right away, and the marker is used up.
+        c.state.car_note, up[0] = "zero offline: Connection timed out", False
+        c.state.last_heartbeat = NOON + 1000
+        charger.CHECK_ZERO_PATH.write_text("")
+        c._heartbeat(NOON + 1001)
+        assert len(beats) == 3 and not charger.CHECK_ZERO_PATH.exists()
+        up[0] = True
+        charger.CHECK_ZERO_PATH.write_text("")
+        c._heartbeat(NOON + 1002)
+        assert len(beats) == 4 and c.state.car_note == ""
+    finally:
+        charger.CHECK_ZERO_PATH.unlink(missing_ok=True)
+        charger.CHECK_ZERO_PATH = marker
+    print("test_car_pi_link_is_retested_while_marked_down: ok")
+
+
 def test_meter_notices_a_stop_without_polling() -> None:
     """A fresh meter reading of nothing during a session triggers one question to the car; otherwise a
     charging car is asked every 5 minutes, not every 2."""
@@ -239,6 +280,7 @@ if __name__ == "__main__":
     test_hard_stop_goes_out_in_the_middle_of_a_wake()
     test_car_pi_offline_is_told_from_a_silent_car()
     test_heartbeat_arms_only_while_a_session_runs()
+    test_car_pi_link_is_retested_while_marked_down()
     test_meter_notices_a_stop_without_polling()
     test_watts_per_amp_follows_the_cars_volts()
     test_car_that_drove_off_mid_session_stops_showing_charging()

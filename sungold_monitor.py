@@ -62,6 +62,7 @@ from common import (
     METER_PATH,
     BATTERY_MODES,
     CHECK_CAR_PATH,
+    CHECK_ZERO_PATH,
     FAST_PATH,
     CONFIG_PATH,
     SESSION_DAYS,
@@ -1146,6 +1147,9 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/car/check":
                 CHECK_CAR_PATH.touch()
                 self._json({"result": "asked the charger to check the car; the Car cell updates within about 30 s"})
+            elif path == "/api/car/link":
+                CHECK_ZERO_PATH.touch()  # the charger sends a plain ssh to the car Pi within a second; the car is not woken
+                self._json({"result": "testing the link to the car Pi; the warning clears within about 15 s if it answers"})
             elif path == "/api/pi/action":
                 self._json({"result": pi.run_action(str(body.get("action", "")))})
             elif path == "/api/wifi":

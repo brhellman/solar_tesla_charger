@@ -37,6 +37,7 @@ import history
 import topoff
 from common import (
     CHECK_CAR_PATH,
+    CHECK_ZERO_PATH,
     CONTROLLER_STATE_PATH,
     FAST_PATH,
     HERE,
@@ -87,6 +88,7 @@ CHARGING_REFRESH_SECONDS = 300  # ask a charging car what it is doing this often
 METER_RECHECK = (3.0, 3)  # a meter that misses a charging car: read it again this often (s) and this many times first
 METER_LOW_WATTS = 100  # the car outlet below this while we think the car charges: ask the car, it may have stopped
 HEARTBEAT_SECONDS = 300  # while a session of ours runs, the car Pi hears from us at least this often (zero/deadman.sh)
+ZERO_RETRY_SECONDS = 120  # while the car Pi link is marked down, a plain ssh tests it this often, so the warning clears
 
 
 def log(message: str) -> None:
@@ -1175,8 +1177,20 @@ class Controller:
             return
         armed = state.charging and not state.other_circuit and not (state.fast and not state.fast_floor)
         tesla.armed = armed
-        last = max(state.last_heartbeat, float(getattr(tesla, "last_run", 0.0)))
-        if armed == self._armed_sent and (not armed or now - last < HEARTBEAT_SECONDS):
+        last = max(float(state.last_heartbeat or 0.0), float(getattr(tesla, "last_run", 0.0)))
+        # A link marked down is tested again on its own (nothing else may go to the car Pi for hours while
+        # idle, so the warning would outlive the outage), and at once on the dashboard's Retry.
+        asked = CHECK_ZERO_PATH.exists()
+        if asked:
+            CHECK_ZERO_PATH.unlink(missing_ok=True)
+        # While it is down, only that spacing applies, also to an arm/disarm that has not gone through yet
+        # (every command carries the armed state anyway), so a dead link is not tried on every loop.
+        if asked:
+            pass
+        elif state.car_note.startswith("zero offline"):
+            if now - last < ZERO_RETRY_SECONDS:
+                return
+        elif armed == self._armed_sent and (not armed or now - last < HEARTBEAT_SECONDS):
             return
         state.last_heartbeat = now  # also after a failure: no retry storm while the link is down
         try:
@@ -2163,7 +2177,7 @@ def main() -> None:
             if once:
                 return
             # run_once reloads config.json, so the interval follows the file too. A dashboard button
-            # (pause, fast charge, check car) ends the wait early, so it acts within a second.
+            # (pause, fast charge, check car, retry the car Pi) ends the wait early, so it acts within a second.
             wait_for_loop(float(controller.config["safety"].get("loop_seconds", 10)))
     finally:
         if not once:

@@ -729,7 +729,7 @@ function showBanner(s, st, stale, chargerStale) {
   const lines = [];
   if (stale) lines.push('No inverter data since ' + (hhmm(s.time_epoch) || 'boot') + '. Check the USB cable to the inverter and Settings &rsaquo; Inverter port.');
   if (chargerStale) lines.push('The charger is not running' + (st.time_epoch ? ' (last seen ' + hhmm(st.time_epoch) + ')' : '') + '. Pi tab &rsaquo; Restart charger.');
-  if (!chargerStale && (st.car || '').startsWith('zero offline')) lines.push('The Pi at the car is unreachable: ' + esc(st.car.replace('zero offline: ', '')) + '. The car cannot be commanded.');
+  if (!chargerStale && (st.car || '').startsWith('zero offline')) lines.push('The Pi at the car is unreachable: ' + esc(st.car.replace('zero offline: ', '')) + '. The car cannot be commanded. ' + (retryingZero ? 'Retrying\u2026' : '<a href="#" onclick="retryCarPi(); return false">Retry</a>'));
   if (!chargerStale && st.paused) lines.push('Solar charging is paused ' + (st.pause_until ? 'until ' + hhmm(st.pause_until) : 'until you resume it') + '. <a href="#" onclick="togglePause(); return false">Resume now</a>');
   if (!chargerStale && st.last_error) lines.push('Last car command failed: ' + esc(st.last_error));
   const faults = stale ? [] : (s.faults || []), serious = faults.some(f => f.serious);
@@ -805,6 +805,13 @@ async function loadToday() {
     if (fc.today_kwh != null) $('today-kv').insertAdjacentHTML('beforeend', cell('Forecast', 'about ' + kwh(fc.today_kwh) + ' kWh today' + (fc.tomorrow_kwh != null ? ', ' + kwh(fc.tomorrow_kwh) + ' kWh tomorrow' : '')));
     $('yday-line').textContent = y ? 'Yesterday: ' + line(y) : '';
   } catch (e) {}
+}
+let retryingZero = false;
+async function retryCarPi() {
+  // A plain ssh to the car Pi on the charger's next loop; the banner clears on the next status if it answered.
+  retryingZero = true; tick();
+  try { await postJSON('/api/car/link', {}); } catch (e) { alert(e.message); }
+  setTimeout(() => { retryingZero = false; tick(); }, 15000);
 }
 async function checkCar() {
   try { const r = await postJSON('/api/car/check', {}); $('car').textContent = 'checking…'; $('reason').textContent = r.result; } catch (e) { alert(e.message); }

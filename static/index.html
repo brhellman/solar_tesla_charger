@@ -1134,6 +1134,15 @@ async function loadSettings() {
   $('blecar').options[0].text = sys['tesla.name'] || 'first car';
   $('blecar').options[1].text = sys['tesla.name2'] || 'second car';
 }
+// The message beside a button. A "Saved" goes away after a few seconds, so the next save visibly
+// answers again; an error stays until the next try.
+const noteTimers = {};
+function note(id, text, cls, keep) {
+  const el = $(id);
+  clearTimeout(noteTimers[id]);
+  el.textContent = text; el.className = cls || '';
+  if (cls === 'ok' && !keep) noteTimers[id] = setTimeout(() => { el.textContent = ''; }, 6000);
+}
 async function saveSystem(ev) {
   ev.preventDefault();
   const body = {};
@@ -1143,23 +1152,25 @@ async function saveSystem(ev) {
     else if (f.kind === 'secret') { if (el.value) body[f.key] = el.value; }
     else body[f.key] = el.value;
   }
+  note('sysmsg', 'Saving\u2026');
   try {
     await postJSON('/api/config', body);
-    $('sysmsg').textContent = 'Saved. The charger picks it up within 10 seconds.'; $('sysmsg').className = 'ok';
+    note('sysmsg', 'Saved at ' + hhmm(Date.now() / 1000) + '. The charger picks it up within 10 seconds.', 'ok');
     loadSettings();
-  } catch (e) { $('sysmsg').textContent = e.message; $('sysmsg').className = 'bad'; }
+  } catch (e) { note('sysmsg', e.message, 'bad'); }
 }
 async function testNotify() {
-  try { const r = await postJSON('/api/notify/test', {}); $('sysmsg').textContent = r.result; $('sysmsg').className = 'ok'; }
-  catch (e) { $('sysmsg').textContent = e.message; $('sysmsg').className = 'bad'; }
+  note('sysmsg', 'Sending\u2026');
+  try { const r = await postJSON('/api/notify/test', {}); note('sysmsg', r.result, 'ok', true); }
+  catch (e) { note('sysmsg', e.message, 'bad'); }
 }
 async function changePassword(ev) {
   ev.preventDefault();
   try {
     await postJSON('/api/password', {current: $('pw-old').value, new: $('pw-new').value});
-    $('pwmsg').textContent = 'Password changed. Other devices must log in again.'; $('pwmsg').className = 'ok';
+    note('pwmsg', 'Password changed. Other devices must log in again.', 'ok', true);
     $('pw-old').value = $('pw-new').value = '';
-  } catch (e) { $('pwmsg').textContent = e.message; $('pwmsg').className = 'bad'; }
+  } catch (e) { note('pwmsg', e.message, 'bad'); }
 }
 async function logout() {
   await fetch('/logout', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
@@ -1170,11 +1181,12 @@ async function save(ev) {
   const body = {battery_mode: $('battery_mode').value, inverter_port: $('inverter_port').value,
                 inverter_check_crc: $('inverter_check_crc').checked, bonus_enabled: $('bonus_enabled').checked};
   for (const k of Object.keys(schema.fields)) body[k] = Number($('f-' + k).value);
+  note('msg', 'Saving\u2026');
   try {
     await postJSON('/api/settings', body);
-    $('msg').textContent = 'Saved. The charger uses it on its next loop.'; $('msg').className = 'ok';
+    note('msg', 'Saved at ' + hhmm(Date.now() / 1000) + '. The charger uses it on its next loop.', 'ok');
     loadSettings();
-  } catch (e) { $('msg').textContent = e.message; $('msg').className = 'bad'; }
+  } catch (e) { note('msg', e.message, 'bad'); }
 }
 async function loadLogs() {
   const fill = (box, lines, empty) => { box.textContent = (lines || []).join('\n') || empty; box.scrollTop = box.scrollHeight; };

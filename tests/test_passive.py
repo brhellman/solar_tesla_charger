@@ -176,6 +176,42 @@ def test_car_pi_link_is_retested_while_marked_down() -> None:
     print("test_car_pi_link_is_retested_while_marked_down: ok")
 
 
+def test_a_command_lost_on_the_link_is_forgotten_when_the_link_is_back() -> None:
+    """A start that fails on the ssh link marks the link down, and its error goes away when the link
+    works again, although the idle charger sends no further command (2026-12-03: the link came back at
+    06:03 and "Last car command failed: ... No route to host" stood on the dashboard until noon)."""
+    c = controller(charging=False, amps=0)
+    c.config = {**c.config, "tesla_api": {**c.config["tesla_api"], "backend": "ble", "ble": {"ssh_host": "pi@car", "key_file": "/k.pem"}}}
+    up = [False]
+
+    def apply(decision):
+        if not up[0]:
+            raise charger.CarPiOffline("ssh: connect to host 192.168.1.51 port 22: No route to host")
+        return "ok"
+
+    def beat():
+        if not up[0]:
+            raise charger.CarPiOffline("ssh: connect to host 192.168.1.51 port 22: No route to host")
+    c.tesla.apply, c.tesla.heartbeat = apply, beat
+    start = charger.Decision("start", 12, 0, "sun", "solar")
+    assert "COMMAND FAILED" in c.command(start, NOON)
+    assert c.state.last_error and c.state.car_note.startswith("zero offline"), (c.state.last_error, c.state.car_note)
+    up[0] = True
+    c._heartbeat(NOON + charger.ZERO_RETRY_SECONDS + 1)  # the link test, no command
+    assert c.state.last_error == "" and c.state.car_note == "", (c.state.last_error, c.state.car_note)
+    # An error the car itself gave is kept: the link working says nothing about it.
+    c.tesla.apply = lambda decision: (_ for _ in ()).throw(RuntimeError("tesla-control charging-start: Couldn't verify success"))
+    assert "COMMAND FAILED" in c.command(start, NOON + 300)
+    c._zero_link(None)
+    assert "verify success" in c.state.last_error and not c.state.car_note.startswith("zero offline"), c.state.last_error
+    # And a command that goes through clears the link warning as well as the error.
+    c.state.car_note = "zero offline: Connection timed out"
+    c.tesla.apply = lambda decision: "ok"
+    c.command(charger.Decision("start", 12, 0, "sun", "solar", urgent=True), NOON + 600)
+    assert c.state.last_error == "" and c.state.car_note == "", (c.state.last_error, c.state.car_note)
+    print("test_a_command_lost_on_the_link_is_forgotten_when_the_link_is_back: ok")
+
+
 def test_meter_notices_a_stop_without_polling() -> None:
     """A fresh meter reading of nothing during a session triggers one question to the car; otherwise a
     charging car is asked every 5 minutes, not every 2."""
@@ -281,6 +317,7 @@ if __name__ == "__main__":
     test_car_pi_offline_is_told_from_a_silent_car()
     test_heartbeat_arms_only_while_a_session_runs()
     test_car_pi_link_is_retested_while_marked_down()
+    test_a_command_lost_on_the_link_is_forgotten_when_the_link_is_back()
     test_meter_notices_a_stop_without_polling()
     test_watts_per_amp_follows_the_cars_volts()
     test_car_that_drove_off_mid_session_stops_showing_charging()

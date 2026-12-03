@@ -731,7 +731,8 @@ function showBanner(s, st, stale, chargerStale) {
   if (chargerStale) lines.push('The charger is not running' + (st.time_epoch ? ' (last seen ' + hhmm(st.time_epoch) + ')' : '') + '. Pi tab &rsaquo; Restart charger.');
   if (!chargerStale && (st.car || '').startsWith('zero offline')) lines.push('The Pi at the car is unreachable: ' + esc(st.car.replace('zero offline: ', '')) + '. The car cannot be commanded. ' + (retryingZero ? 'Retrying\u2026' : '<a href="#" onclick="retryCarPi(); return false">Retry</a>'));
   if (!chargerStale && st.paused) lines.push('Solar charging is paused ' + (st.pause_until ? 'until ' + hhmm(st.pause_until) : 'until you resume it') + '. <a href="#" onclick="togglePause(); return false">Resume now</a>');
-  if (!chargerStale && st.last_error) lines.push('Last car command failed: ' + esc(st.last_error));
+  // A command that failed on the link to the car Pi is already told by the line above.
+  if (!chargerStale && st.last_error && !(st.car || '').startsWith('zero offline')) lines.push('Last car command failed: ' + esc(st.last_error));
   const faults = stale ? [] : (s.faults || []), serious = faults.some(f => f.serious);
   for (const f of faults) lines.push((f.serious ? 'Inverter FAULT ' : 'Inverter notice ') + f.code + ': ' + esc(f.text) + (f.since ? ' (since ' + hhmm(f.since) + ')' : '') + '.');
   const b = $('banner');

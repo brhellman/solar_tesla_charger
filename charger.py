@@ -167,6 +167,7 @@ class ControllerState:
     # Not persisted
     last_command_try: float = 0.0
     last_error: str = ""
+    last_error_link: bool = False  # last_error was the ssh link to the car Pi, not the car: gone once the link is back
     car_ready: bool = True
     car_note: str = ""
     away: str = ""
@@ -1157,6 +1158,10 @@ class Controller:
             log("car Pi link is back")
             self.event("car", "car Pi link is back", action="zero")
             state.car_note = ""  # the car itself says the rest
+        if down is None and state.last_error_link:
+            # The last command failed on the link, and the link works again. An idle charger may send
+            # nothing more for hours, so the "last car command failed" warning would outlive the outage.
+            state.last_error, state.last_error_link = "", False
 
     def _checkpoint(self) -> None:
         """Between the steps of a slow car query: feed the watchdog and run the grid rule, so a hard stop
@@ -1735,7 +1740,9 @@ class Controller:
         except StopSent:
             return "not sent: a safety stop went out first"  # the wake inside this command ran the grid rule
         except Exception as exc:
-            state.last_error = str(exc)[:300]
+            state.last_error, state.last_error_link = str(exc)[:300], isinstance(exc, CarPiOffline)
+            if state.last_error_link:
+                self._zero_link(exc)  # the link is down; the car was never asked
             if decision.action == "limit":
                 state.last_limit_try, state.limit_tries = now, state.limit_tries + 1
                 state.save()
@@ -1753,7 +1760,8 @@ class Controller:
                 self._end_bonus(now, f"car did not answer the start ({state.last_error[:80]})")
                 state.last_car_refresh = 0.0
             return f"COMMAND FAILED: {state.last_error}"
-        state.last_error = ""
+        state.last_error, state.last_error_link = "", False
+        self._zero_link(None)
         self.event("command", f"{label}: {decision.reason}",
                    action=decision.action, amps=decision.amps, reason=decision.reason, tag=decision.tag, ok=True, result=result[:200])
         if decision.action == "limit":

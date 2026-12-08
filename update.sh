@@ -18,9 +18,12 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
 else
   date '+files from %Y-%m-%d %H:%M' > VERSION
 fi
-# Only tracked files, plus VERSION: never the laptop's config.json, auth.json, history or certs.
+# Only the code, plus VERSION: never this computer's config.json, auth.json, keys, history or certs.
+# In a git clone that is the tracked files. In a plain copy (a ZIP download) it is every file
+# except the ones .gitignore lists, which the pattern below repeats.
 FILES=$(mktemp)
-{ git ls-files 2>/dev/null || find . -type f -not -path './.git/*'; echo VERSION; } | grep -vE '^(config\.json|auth\.json|settings\.json|hotspot\.txt|history\.db.*|controller_state\.json|certs/.*|zero/(private|public)\.pem)$' > "$FILES"
+KEEP_OUT='^(config\.json.*|auth\.json|settings\.json|hotspot\.txt|firstboot\.conf|\.deploy_target|\.stamp|history\.db.*|energy_log\..*|weekly_report\.txt|controller_state\.json|forecast\.json|topoff_model\.json|status\.json|live_watts\.json|sungold_state\.json|charger\.log|RESTARTING|CHECK_CAR|CHECK_ZERO|DISABLED|FAST_CHARGE|certs/.*|addons/.*|run/.*|\.venv/.*|\.git/.*|.*__pycache__/.*|.*\.pyc|zero/(private\.pem|public\.pem|ble_ssh_key.*|known_hosts|tesla-control))$'
+{ git ls-files 2>/dev/null || find . -type f -printf '%P\n'; echo VERSION; } | grep -vE "$KEEP_OUT" | sort -u > "$FILES"
 echo "==> copying $(wc -l < "$FILES") files to $TARGET:~/solar_tesla_charger/"
 rsync -a --files-from="$FILES" . "$TARGET:solar_tesla_charger/"
 rm -f "$FILES"

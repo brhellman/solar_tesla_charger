@@ -17,7 +17,11 @@ WIFI_PSK=${3:-}
 USER_NAME=${4:-${USER:-pi}}
 HOST=${5:-car-zero}
 REGDOM=${REGDOM:-US}
-TZ_NAME=$(python3 -c 'import json, os; f = "config.json" if os.path.exists("config.json") else "config.example.json"; print(json.load(open(f))["site"].get("timezone", "UTC"))')
+# The car Pi's timezone (its nightly update reboot is at 03:00 local): TZ_NAME if you set it,
+# else "timezone" under "site" in config.json, else this computer's own zone.
+TZ_NAME=${TZ_NAME:-$(python3 -c 'import json, os; f = "config.json" if os.path.exists("config.json") else "config.example.json"; print(json.load(open(f))["site"].get("timezone", ""))')}
+[ -n "$TZ_NAME" ] || TZ_NAME=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+[ -n "$TZ_NAME" ] || TZ_NAME=UTC
 
 if [ ! -d "$BOOT" ] || [ ! -f "$BOOT/config.txt" ] || [ ! -f "$BOOT/cmdline.txt" ]; then
   echo "usage: bash zero/prepare_zero_card.sh /path/to/bootfs \"WIFI_NAME\" \"WIFI_PASSWORD\" [user] [hostname]"
@@ -103,12 +107,12 @@ echo "================================================================"
 echo " Car Pi card is ready. Put it in the Pi near the car and power it up."
 echo
 echo "   user:       ${USER_NAME}        hostname: ${HOST}.local"
-echo "   Wi-Fi:      ${WIFI_SSID}"
+echo "   Wi-Fi:      ${WIFI_SSID}        timezone: ${TZ_NAME}"
 echo "   ssh:        ssh ${USER_NAME}@${HOST}.local   (your key and the shed Pi's key)"
 echo "   fallback hotspot if it cannot reach that Wi-Fi for 8 minutes:"
 echo "      Wi-Fi name ${HOST}   password ${HOTSPOT_PW}   then ssh ${USER_NAME}@10.42.0.1"
 echo
 echo " On the shed Pi's dashboard, Settings > Car connection should show"
 echo "   SSH host ${USER_NAME}@${HOST}.local and key path /home/${USER_NAME}/tesla/private.pem."
-echo " Then, standing at the car with your key card: Settings > Pair with car."
+echo " Then, standing at the car with your key card: Settings > Pair a car."
 echo "================================================================"

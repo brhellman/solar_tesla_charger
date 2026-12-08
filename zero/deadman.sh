@@ -8,7 +8,7 @@
 # (Wi-Fi down, Pi dead, power cut at the shed) and nobody is watching the grid rule any more, so the car
 # is stopped from here. The outcome goes to ~/.solar/fired, which the shed reads and reports when it is back.
 #
-# The inverter's own settings (solar-only charger source, back-to-grid voltage) remain the real guarantee;
+# The inverter's own settings (output mode SBU, back-to-grid voltage) remain the real guarantee;
 # this closes the window between a lost link and those thresholds.
 
 LIMIT=${LIMIT:-900}          # seconds without a heartbeat before the stop

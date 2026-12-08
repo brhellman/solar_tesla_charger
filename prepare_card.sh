@@ -29,12 +29,19 @@ DEST=$BOOT/solar_tesla_charger
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/app" "$STAGE/run"
-cp -r ./*.py ./*.sh ./*.txt ./*.md config.example.json live_watts.example.json icons "$STAGE/app/"
+cp -r ./*.py ./*.sh ./*.txt ./*.md LICENSE config.example.json live_watts.example.json icons static "$STAGE/app/"
+mkdir -p "$STAGE/app/zero"
+cp zero/deadman.sh "$STAGE/app/zero/"   # the dashboard installs it on the car Pi (Settings > Pair a car)
+# What is installed, for the dashboard footer (same line update.sh writes).
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  printf 'build %s (%s) %s\n' "$(git rev-list --count HEAD)" "$(git log -1 --format=%h)" "$(git log -1 --format=%ci | cut -c1-16)" > "$STAGE/app/VERSION"
+else
+  date '+files from %Y-%m-%d %H:%M' > "$STAGE/app/VERSION"
+fi
 # Your config.json (VIN, token) if you have one, otherwise the template.
 cp "$([ -f config.json ] && echo config.json || echo config.example.json)" "$STAGE/app/config.json"
 rm -f "$STAGE/app/hotspot.txt" "$STAGE/app/weekly_report.txt"
 if [ -f zero/ble_ssh_key ]; then  # lets the charger reach the car Pi over SSH
-  mkdir -p "$STAGE/app/zero"
   cp zero/ble_ssh_key zero/ble_ssh_key.pub "$STAGE/app/zero/"
 fi
 
@@ -119,7 +126,7 @@ echo "   dashboard:   https://${HOST:-raspberrypi}.local:8443   (about 5 minutes
 echo "   password:    ${PASSWORD}"
 echo
 echo " If it cannot reach that Wi-Fi for 8 minutes it starts its own hotspot:"
-echo "   Wi-Fi name:  ${HOST:-the Pi's hostname}"
+echo "   Wi-Fi name:  ${HOST:-the hostname of the Pi}"
 echo "   password:    ${HOTSPOT_PW}"
 echo "   dashboard:   https://10.42.0.1:8443    ssh ${USER_NAME}@10.42.0.1"
 echo

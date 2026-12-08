@@ -4,7 +4,8 @@
 #   sudo ./wired_only.sh            # Ethernet only (Wi-Fi client off, hotspot fallback kept)
 #   sudo ./wired_only.sh --undo     # back to Wi-Fi
 #
-# The address, gateway and DNS are copied from the Wi-Fi profile (wifi-static).
+# Needs the static Wi-Fi profile named wifi-static from RASPBERRY_PI.md, "A fixed IP address":
+# the address, gateway and DNS are copied from it.
 # The switch runs in the background, so an SSH session over Wi-Fi may drop: reconnect
 # to the same address over the cable after ~30 s. If the gateway does not answer over
 # the cable within 45 s, the Pi goes back to Wi-Fi by itself.
@@ -18,9 +19,17 @@ LOG=/var/log/wired_only.log
 
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 
+# The Wi-Fi profile the imager made at first boot is named netplan-wlan0-<your SSID>.
+# It is the DHCP fallback behind wifi-static, so it follows wifi-static on and off.
+imager_wifi() {  # $1 = yes or no
+  nmcli -t -f NAME con show | grep '^netplan-wlan0-' | while IFS= read -r name; do
+    nmcli con mod "$name" connection.autoconnect "$1" 2>/dev/null || true
+  done || true
+}
+
 if [ "${1:-}" = "--undo" ]; then
   nmcli con mod "$WIFI" connection.autoconnect yes
-  nmcli con mod netplan-wlan0-YOUR_SSID connection.autoconnect yes 2>/dev/null || true
+  imager_wifi yes
   nmcli con mod "$ETH" connection.autoconnect no 2>/dev/null || true
   nohup sh -c "nmcli con down $ETH; nmcli radio wifi on; nmcli con up $WIFI" >>"$LOG" 2>&1 &
   echo "going back to Wi-Fi in the background (log: $LOG)"
@@ -47,13 +56,14 @@ nmcli con mod netplan-eth0 connection.autoconnect no 2>/dev/null || true
 
 echo "switching to Ethernet at $addr in the background (log: $LOG); reconnect in ~30 s"
 nohup bash -c "
+  $(declare -f imager_wifi)
   echo \"\$(date) switching to $ETH\"
   nmcli con down $WIFI || true
   nmcli con up $ETH
   for i in \$(seq 45); do
     if ping -c1 -W1 -I eth0 $gw >/dev/null 2>&1; then
       nmcli con mod $WIFI connection.autoconnect no
-      nmcli con mod netplan-wlan0-YOUR_SSID connection.autoconnect no 2>/dev/null || true
+      imager_wifi no
       echo \"\$(date) wired: gateway answers over eth0; Wi-Fi client autoconnect off\"
       exit 0
     fi

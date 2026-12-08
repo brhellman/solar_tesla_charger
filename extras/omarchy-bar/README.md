@@ -4,7 +4,7 @@
 Omarchy bar, and pops up a desktop notification when something is really wrong
 (car charging from the grid, inverter fault, charger stopped, Pi not answering).
 
-The pop-up also carries the battery top-off estimate from the dashboard's
+The bar tooltip also carries the battery top-off estimate from the dashboard's
 Today card: energy still needed, when it should be full and at what rate, and
 how close past estimates came (`/api/topoff`, fetched once a minute and kept in
 `~/.config/shed-solar/topoff.json` between runs).
@@ -26,7 +26,16 @@ the Pi has new readings about every 5 s.
     CFG
 
 The laptop needs SSH key login to the Pi (used once to mint a dashboard
-session) plus `curl` and `jq`. Add it to the bar in `~/.config/omarchy/shell.json`:
+session; the app is expected in `~/solar_tesla_charger` there) plus `curl`,
+`jq` and `notify-send`.
+
+Recommended: let the widget verify the Pi, so its login cookie cannot go to another
+machine with the same address on someone else's network:
+
+    scp pi@192.168.1.50:solar_tesla_charger/certs/ca.crt ~/.config/shed-solar/ca.crt
+
+Without that file the Pi's self-signed certificate is accepted unchecked.
+ Add it to the bar in `~/.config/omarchy/shell.json`:
 
     {
       "id": "shed-solar",

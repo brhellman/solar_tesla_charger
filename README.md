@@ -10,8 +10,8 @@ It suits a small off-grid or hybrid system with the car on a modest circuit (a 1
 |---|---|---|
 | Inverter | **SRNE** hybrid inverters over Modbus RTU on the USB/RS485 port, sold under many brands: **tested** on a Sungold SPH10K48P. Check that your model is an SRNE inside before buying anything | Settings → Inverter, protocol `srne` |
 | | **Voltronic / Axpert** style inverters (PI30 protocol: QPIGS over USB HID or RS232; MPP Solar and many others): should work, untested here | protocol `pi30` |
-| | **Anything Solar Assistant reads** (dozens of brands), over its local MQTT | `source.mode` = `solar_assistant` |
-| | Anything else that can write a small JSON file with PV, load, battery and grid numbers | see `live_watts.example.json` |
+| | **Anything Solar Assistant reads** (dozens of brands), over its local MQTT: feeds the charger only, untested here | `source.mode` = `solar_assistant`, by hand in `config.json` (see **Files**) |
+| | Anything else that can write a small JSON file with PV, load, battery and grid numbers: feeds the charger only | see `live_watts.example.json` |
 | Battery | A 48 V class bank (LiFePO4 16S, 51.2 V nominal, is what the defaults assume) | Size and limits in Settings |
 | Car | Any Tesla that `tesla-control` supports, on a charger fed by the inverter's AC output (mobile connector or wall connector) | |
 | Car link | **Bluetooth (recommended, fully local):** a second Pi with built-in Bluetooth near the car (any Pi 3/4/Zero W/Zero 2 W), or the shed Pi itself if the car parks within about 10 m | `BLUETOOTH.md` |
@@ -22,13 +22,33 @@ It suits a small off-grid or hybrid system with the car on a modest circuit (a 1
 ## Quick start
 
 1. Set up the inverter so the car can never be switched onto the grid: see **The grid rule** below. This is the real safety guarantee; the Pi is the backup.
-2. Install on the Pi: `bash install.sh` (or `prepare_card.sh` for a card that installs itself). It prints the dashboard address and password. See `RASPBERRY_PI.md`.
-3. On the dashboard, go through **Settings**: inverter protocol, site location, panels per PV input, battery bank, car circuit voltage and amp limit, then the car connection. The charger starts in `dry_run` (it logs what it would do and never touches the car) until you pick a real backend.
+2. On the Pi, get the code and run the guided setup:
+
+   ```bash
+   git clone https://github.com/brhellman/solar_tesla_charger.git
+   cd solar_tesla_charger
+   bash setup.sh
+   ```
+
+   `setup.sh` asks for the inverter type, the shed's location, the panels, the battery bank and the car's circuit, saves them to `config.json`, and then runs `install.sh`, which prints the dashboard address and password. (`bash setup.sh --dry-run` only shows what it would save. `bash install.sh` alone installs with the defaults and asks nothing; `prepare_card.sh` makes a card that installs itself.) See `RASPBERRY_PI.md`.
+3. On the dashboard, go through **Settings**: check what the setup saved (inverter protocol, site location, panels per PV input, battery bank, car circuit voltage and amp limit), then set the car connection. The charger starts in `dry_run` (it logs what it would do and never touches the car) until you pick a real backend.
 4. For Bluetooth, set up the car Pi (`BLUETOOTH.md`) and pair its key from the dashboard.
 
 ## Reference build
 
-The setup this was built and tested on: four 590 W panels (2.4 kW) on a Sungold SPH10K48P (an SRNE ASF48100U200-H) with its AC input on the grid, two 48 V 100 Ah LiFePO4 batteries, and a Tesla on the 120 V mobile connector (5-12 A) fed from the inverter's output. A Pi 4 reads the inverter over its USB-B port; a Pi 3B at the car runs `tesla-control` over Bluetooth. Menu numbers and quirks below are from that inverter; check your own inverter's manual for the matching settings.
+The setup this was built and tested on:
+
+| Part | What was used |
+|---|---|
+| Panels | Four 590 W panels (2.4 kW), all in series on the inverter's PV2 input; PV1 is empty |
+| Inverter | Sungold SPH10K48P (an SRNE ASF48100U200-H), with its AC input on the grid |
+| Batteries | Two Eco-Worthy Cubix 100 (48 V 100 Ah LiFePO4 each, 10.2 kWh together) |
+| Car circuit | A Tesla on the mobile connector, fed from the inverter's output: a 120 V outlet at 5-12 A, and a 240 V NEMA 14-30 outlet at up to 24 A |
+| Shed Pi | Raspberry Pi 4, USB-A to USB-B cable to the inverter |
+| Car Pi | Raspberry Pi 3B near the car, running `tesla-control` over Bluetooth |
+| Car circuit meter | Peacefair PZEM-016 with its 100 A split-core CT, on a DSD TECH SH-U11 USB RS485 adapter (FTDI) |
+
+Menu numbers and quirks below are from that inverter; check your own inverter's manual for the matching settings.
 
 ## The grid rule: hardware first, software second
 
@@ -52,10 +72,10 @@ The car must be plugged into a circuit fed by the inverter's AC output. A utilit
 
 ## Long-term data
 
-Everything needed to judge later whether this setup works, and under what conditions, is kept in `history.db` (SQLite, in the app folder, about 20 MB a year, never pruned, copied to `history.db.bak` once a day, kept across code updates). Two tables:
+Everything needed to judge later whether this setup works, and under what conditions, is kept in `history.db` (SQLite, in the app folder, about 20 MB a year, never pruned, copied to `history.db.bak` once a day, kept across code updates). The two main tables (the daily forecasts and the top-off estimates have one each as well):
 
-- `samples`: one row every 5 minutes from the inverter reader, integrated from every reading so cloudy days total correctly. Per row: watt-hours per PV input, load, grid, battery in and out, car and car-from-battery; peak PV and load; min/avg/max battery voltage and SOC; grid voltage; inverter module temperatures (SRNE registers 0x0220 to 0x0222, hottest kept; the documented ambient register 0x0223 reads a constant on this firmware so it is not used); the car's SOC and limit; the battery policy in force; and how many seconds the charger spent charging, without inverter data, in a hard stop, paused, with the car unplugged, waiting for sun, or blocked by the battery policy. It records whenever the reader has inverter data, whether or not the charger is running.
-- `events`: every car command and its result (or failure), hard stops and recoveries, car state surprises (stopped by itself, started by itself, amps mismatch), settings and config changes with old and new values, pause/resume, service starts and stops, inverter cable changes, and a configuration snapshot (settings plus config without secrets) at every charger start and once a day. Charging sessions, with their energy, policy, car SOC before and after and the reason they ended, are built from these.
+- `samples`: one row every 5 minutes from the inverter reader, integrated from every reading so cloudy days total correctly. Per row: watt-hours per PV input, load, grid, battery in and out, car and car-from-battery; peak PV and load; min/avg/max battery voltage, average and minimum SOC; grid voltage; inverter module temperatures (SRNE registers 0x0220 to 0x0222, hottest kept; the documented ambient register 0x0223 reads a constant on this firmware so it is not used); the car's SOC and limit; the battery policy in force; and how many seconds the charger spent charging, without inverter data, in a hard stop, paused, with the car unplugged, waiting for sun, or blocked by the battery policy. It records whenever the reader has inverter data, whether or not the charger is running.
+- `events`: every car command and its result (or failure), hard stops and recoveries, car state surprises (stopped by itself, started by itself, amps mismatch), settings and config changes with old and new values, pause/resume, service starts and stops, inverter cable changes, and a configuration snapshot at every charger start and once a day (settings plus config; tokens and the notification topic only as set or not set, but the VIN and the shed's coordinates are readable, so look before you share `history.db` or an events CSV). Charging sessions, with their energy, policy, car SOC before and after and the reason they ended, are built from these.
 
 The Stats tab, the CSV downloads, `charger.py --report` and `python3 history.py --days 30 --events` (on the Pi) all read from it. For anything else, `sqlite3 history.db` works on a copy: `history.db.bak` is a clean file you can `scp` home.
 
@@ -154,9 +174,10 @@ The 80% is meant for a car normally kept at 70%: a few extra percent from sun th
 
 - PV surplus = PV − inverter idle − other shed load. The car's own draw is taken back out of the inverter's load reading.
 - Battery assist = the Settings value when the policy allows it, otherwise 0.
-- Starting and raising amps use the *worst* surplus of the last 60 s (smoothing), so a bright minute between clouds doesn't start the car. Lowering amps uses the current reading.
+- Starting and raising amps use the *worst* surplus of the last 60 s (smoothing), so a bright minute between clouds doesn't start the car. Lowering amps uses the best reading of the same window, so one bad reading does not cut them.
 - Start and stop are at least 5 minutes apart and amp changes 45 s apart, so a passing cloud doesn't cycle the car's contactor. Safety stops ignore both limits.
-- Every 5 minutes while the car should be charging, or while the shed load is big enough to be the car, the Pi asks the car what it is actually doing (Tessie, or `state charge` over Bluetooth). With a meter on the car outlet the Pi mostly does not need to ask: an outlet that reads nothing for a minute during a session means the car stopped on its own, and that triggers one question right away. A car charging without us is taken over so the policy applies; a car that ignored a stop is counted correctly and stopped again. While the car is idle it is asked every 30 minutes (every 5 while there is sun to use, hourly once it is full), because a Bluetooth query can wake it. When no car answers Bluetooth at all the Live tab says "Car away, no Bluetooth contact since 15:35, last 70% of 80%", nothing is commanded, a bonus in progress ends, and the car is asked again on the same schedule until it is back. A sleeping car does not answer and plugging it in does not wake it, so when the policy would charge the car right now (sun up, or reserve/drain at night) and the car was last seen unplugged or stopped, the Pi wakes it once an hour to ask. The "Check car" button always wakes it. The Live tab shows the car's own charge level next to its watts, with "as of HH:MM" when the answer is more than an hour old.
+- A cloud is ridden out before a stop: when the sun drops below the keep threshold the car holds its amps for the smoothing window, then goes to the minimum amps, and is stopped only when the sun has stayed low for "Low sun must last this long before stopping" (5 minutes by default).
+- Every 5 minutes while the car should be charging, or while the shed load is big enough to be the car, the Pi asks the car what it is actually doing (Tessie, or `state charge` over Bluetooth). With a meter on the car outlet the Pi mostly does not need to ask: an outlet that reads nothing for a minute during a session means the car stopped on its own, and that triggers one question right away. A car charging without us is taken over so the policy applies; a car that ignored a stop is counted correctly and stopped again. While the car is idle it is asked every 30 minutes (every 5 while there is sun to use, hourly once it is full), to leave a sleeping car alone. When no car answers Bluetooth at all the Live tab says "Car away, no Bluetooth contact since 15:35, last 70% of 80%", nothing is commanded, a bonus in progress ends, and the car is asked again on the same schedule until it is back. A sleeping car does not answer and plugging it in does not wake it, so when the policy would charge the car right now (sun up, or reserve/drain at night) and the car was last seen unplugged or stopped, the Pi wakes it once an hour to ask. The **check** button in the Live tab's Car cell ("Check car" below) always wakes it. The Live tab shows the car's own charge level next to its watts, with "as of HH:MM" when the answer is more than an hour old.
 - With the bonus tier armed the amps follow the sun as in `sun_only`, plus the upward probe described above, and the car's limit is the bonus limit. The Pi's own limit check runs before anything else: a car at or past its limit is stopped, or left alone.
 - Every loop reads the inverter and applies the grid rule *before* it talks to the car: a Bluetooth wake or a second car can take minutes, and a stop never waits behind that. The Live tab says "waking the car…" or "asking the car…" meanwhile.
 - If a car command fails, it's retried every 30 s, and the failure shows in red on the dashboard. A safety stop or a button (pause, fast charge) never waits for that retry. A command that hangs is given up after 25 s (cloud) or 40 s (Bluetooth), so a slow backend can't keep the grid check from running for long.
@@ -170,7 +191,7 @@ The 80% is meant for a car normally kept at 70%: a few extra percent from sun th
 - A full shed battery makes the inverter throttle the panels down to the shed's own draw, so at noon the PV reading can look like night. "Sun is up" therefore also goes by the solar forecast and the sun's height, and whenever the battery is full in daylight the Pi starts the car at the minimum amps and probes upward one amp at a time while the battery is not being drained, bonus tier or not.
 - The grid rule runs between the steps of every slow car query (a wake takes up to a minute, a second car longer), so a hard stop waits for at most one Bluetooth command, never for a whole wake-and-ask round.
 - Dead-man stop (Bluetooth via a car Pi): the shed cannot enforce the grid rule once it has lost contact with the car Pi, so the car Pi enforces one thing itself: if the shed falls silent for 15 minutes during a charging session (Wi-Fi down, Pi dead, power cut at the shed), it stops the car. Every command carries the arm/disarm along, plus a heartbeat at least every 5 minutes while a session runs. Install it once from Settings > Pair a car; see BLUETOOTH.md.
-- Notifications: an ntfy topic URL under Settings > Notifications gets a push for a hard stop, a car that left, a meter that disagrees with the inverter, an inverter that stops answering, and a dead-man stop.
+- Notifications: an ntfy topic URL under Settings > Notifications gets a push for a hard stop, a car that left, a meter that disagrees with the inverter, an inverter that stops answering (and when it answers again), a serious inverter fault code, a charger that stopped in the middle of a session, and a dead-man stop.
 - Two cars, one outlet: enter the second car's VIN, a name and a color under Settings > Car connection, and pair the car Pi's key with it too (Bluetooth panel, pick the second car). Whichever car is on the plug is charged under the same settings; move the plug and the Pi finds the other car by itself. It asks the other car when the car it knew says it is unplugged or has left, is on another circuit, or when the inverter carries a car-sized load that no session of the Pi's explains (the other car started charging on its own). A sleeping car is woken for that only by Check car, or at most hourly while the policy would charge it. After moving the plug from a car that is full and asleep to one that does not start by itself, press Check car. The Live tab draws the car on the plug in its own color and the other one parked beside it, and the sessions table gets a Car column.
 - Fast charge: the Fast charge button on the Live tab charges at the most the car's plug allows (32 A on a 50 A circuit, 12 A on the shed outlet). The picker next to it says how far it may go: "until full, grid if needed" is the classic fast charge, which ends by itself when the car is full or unplugged; "from the shed until its battery is at N %" dumps the shed battery into the car at full amps, with the no-grid rule and the hard floor still in force, and ends with one stop when the shed battery is down to N % (then the solar rules are back; the headline shows the floor and the battery's current level). Stop fast charge ends either kind (one stop). It also ends a pause; pausing ends it. The charger loop wakes within a second when a button is pressed, and the button reads "Starting…" or "Pausing…" until the charger has acted; a fast charge on a sleeping car still needs the wake (10-30 s) before the car can say what its plug allows.
 - Pause before plugging the car into any other outlet if you want the Pi to keep its hands off entirely: pick "for 1 hour", "for 3 hours", "until tomorrow 7:00" or "until I resume" next to the Pause button on the Live tab (or `./disable.sh`, or a file named `DISABLED`). The Pi sends one stop, then leaves the car alone (a charge you start by hand while paused is not taken over), and shows a banner on every tab until it resumes by itself or you press Resume.
@@ -193,7 +214,9 @@ Wiring, with the shed subpanel off:
 1. Screw block (label on the back, top to bottom): **1, 2** the CT leads, **3 L** the car circuit's hot (the wire the CT clamps), **4 N** its neutral. L/N power the measuring side and must be on the car circuit, after its breaker. It draws under a watt.
 2. The CT clamp closes around that circuit's **hot conductor only** (one wire, not the cable); the arrow on the clamp does not matter for watts.
 3. RS485 port (**GND, A, B, 5V**): A and B to the adapter's **A+** and **B-** (T/R+ and T/R- on the DSD TECH SH-U11; a twisted pair, swap them if the meter does not answer). The port is isolated from the mains and its transceiver takes 5 V from outside: 5V and GND to the Pi's header (pin 2 and pin 6) or to the adapter's 5V/GND if it has them. The adapter goes into a USB port on the Pi.
-4. Subpanel on. In Settings → Car circuit meter pick **PZEM-016**, leave the port on auto (it takes an FTDI or other USB serial adapter that is not the inverter's; the inverter's own converter keeps its port) and the address on 1. The Load card on the Live tab shows "Car outlet 0 W · 120 V" within seconds, and the car's real watts once it charges. Check that the meter's watts match the car's amps × volts; a meter that reads 0 W while the car charges from the shed has an open or misplaced clamp, and the Pi says so in an event ("check the CT clamp").
+4. Subpanel on. In Settings → Car circuit meter pick **PZEM-016**, leave the port on auto (auto finds an FTDI adapter; any other kind has to be picked by its port; the inverter's own converter keeps its port) and the address on 1. The Load card on the Live tab shows "Car outlet 0 W · 120 V" within seconds, and the car's real watts once it charges. Check that the meter's watts match the car's amps × volts; a meter that reads 0 W while the car charges from the shed has an open or misplaced clamp, and the Pi says so in an event ("check the CT clamp").
+
+A 240 V car circuit across both hots (such as a NEMA 14-30) has no neutral current to measure in one place: put the CT on one hot, wire L and N to that hot and neutral, and set "Car load" to 2 in Settings → Car circuit meter. The meter then sees half the car's power and the Pi doubles its volts, watts and kWh.
 
 What changes with the meter: the car's draw used in the surplus is measured; "is the car on the shed outlet" is answered by the meter (the amp-step check is not used); a car-sized draw on the outlet, not the inverter's load, is what makes the Pi ask the car; and the history's `car_wh` is measured (the `car_meter_wh` and `car_meter_secs` columns show how much of each row was). Everything falls back to the old inference whenever the meter reading is more than 30 s old, so an unplugged adapter degrades, never stops, the charger. The inverter data is still what the grid rule runs on; the meter never replaces it.
 
@@ -209,13 +232,28 @@ From a shell on the Pi, with the reader stopped (`sudo systemctl stop sungold-mo
 | `auth.json` | Salted hash of the dashboard password (mode 600) | app folder |
 | `hotspot.txt` | Password of the fallback hotspot (mode 600) | app folder |
 | `certs/` | The Pi's own certificate authority (`ca.*`, kept across updates, trusted once per phone) and the dashboard certificate it signs (re-issued when the Pi's name or addresses change) | app folder |
-| `zero/` | Car Pi card tools and keys: `ble_ssh_key` (shed Pi → car Pi SSH), `private.pem`/`public.pem` (car key, only on the car Pi), `tesla-control` binary | your computer; only `ble_ssh_key` goes to the Pi 4 |
+| `zero/` | Car Pi card tools and keys: `ble_ssh_key` (shed Pi → car Pi SSH), `private.pem`/`public.pem` (the car key: made on your computer, used on the car Pi, never on the shed Pi), the `tesla-control` binary, `deadman.sh` | your computer; the shed Pi gets `ble_ssh_key`, `deadman.sh` and its own `known_hosts` |
 | `history.db` | Long-term history: one row per 5 minutes, an events table and the daily solar forecasts (SQLite); `history.db.bak` is a daily copy | app folder, kept across updates |
 | `forecast.json` | The latest forecast.solar answer, so the dashboard has it right after a reboot | app folder |
 | `controller_state.json` | Whether we started the car, so a restart doesn't lose track | app folder, written on change |
-| `live_watts.json`, `status.json`, `car_meter.json`, `charger.log` | Live data | `/run/solar` (RAM, spares the SD card) |
+| `live_watts.json`, `sungold_state.json`, `status.json`, `car_meter.json`, `charger.log`, `zero_ip` | Live data | `/run/solar` (RAM, spares the SD card) |
 
-Anything local can feed the controller instead of the USB reader by writing `live_watts.json` (see `live_watts.example.json`, with a fresh `time_epoch`). Solar Assistant MQTT also works: set `source.mode` to `solar_assistant`.
+Anything local can feed the charger instead of the USB reader by writing `live_watts.json` (see `live_watts.example.json`; rewrite the file every few seconds, its modification time is its age, or add a `time_epoch`). Solar Assistant MQTT also works: set `source.mode` to `solar_assistant` by hand in `config.json` (it is not on the Settings tab). Both paths feed the charger's decisions only: the Live tab, the history and the top-off estimate come from the USB reader, and neither path was tested on the reference build.
+
+## Helper scripts
+
+| Script | What it does |
+|---|---|
+| `setup.sh` | Guided setup on the Pi: asks for the inverter, location, panels, battery bank and car circuit, saves `config.json`, runs `install.sh` |
+| `install.sh` | Installs or updates everything on the Pi; asks nothing |
+| `update.sh` | From your computer: copies the code to the Pi and restarts the services, keeping the Pi's settings and history |
+| `prepare_card.sh`, `firstboot.sh` | A freshly imaged SD card that installs itself on first boot |
+| `zero/prepare_zero_card.sh` | The same for the car Pi (`BLUETOOTH.md`) |
+| `clone_card.sh` | Copies a running Pi onto a new SD card in a USB reader |
+| `slim_pi.sh` | Strips a desktop Raspberry Pi OS install down to what the charger needs |
+| `wired_only.sh` | Moves the Pi from Wi-Fi to Ethernet at the same fixed address (`--undo` goes back) |
+| `auto_updates.sh`, `net_watchdog.sh` | Set up by `install.sh`: nightly security updates, and the Wi-Fi watchdog with its fallback hotspot |
+| `enable.sh`, `disable.sh` | Resume and pause solar charging from a shell |
 
 ## What this will not do
 
@@ -224,4 +262,32 @@ Anything local can feed the controller instead of the USB reader by writing `liv
 
 ## Tests
 
-`python3 tests/test_history.py`, `tests/test_bonus.py`, `tests/test_circuit.py`, `tests/test_two_cars.py`, `tests/test_amp_steps.py`, `tests/test_meter.py`, `tests/test_fast.py` and `tests/test_review.py` (or `python3 -m pytest tests/`) check the bonus tier and the Pi-held car limit, the history recorder, the day and session queries, the config snapshot's secret scrubbing, the SRNE temperature parsing, the other-circuit and two-car logic, the amp-step check and the car-circuit meter (its Modbus frames and what the charger does with its reading) against a throwaway database. No hardware needed.
+No hardware needed; each file runs against a throwaway database and a pretend car:
+
+```bash
+for t in tests/test_*.py; do python3 "$t" || break; done    # or: python3 -m pytest tests/
+```
+
+| File | What it checks |
+|---|---|
+| `test_history.py` | the history recorder, the day and session queries, the config snapshot's secret scrubbing, the SRNE temperature and settings parsing, the forecast and day zoom |
+| `test_bonus.py` | the bonus tier, the Pi-held car limit, the sun's height |
+| `test_circuit.py`, `test_amp_steps.py` | a car on another circuit is left alone; the amp-step check |
+| `test_two_cars.py` | two cars on one outlet |
+| `test_meter.py` | the car-circuit meter: its Modbus frames and what the charger does with its reading |
+| `test_fast.py`, `test_dashboard_fast.py` | fast charge, and its button end to end through the dashboard |
+| `test_passive.py` | the full-battery trial start, the grid rule during a slow car query, the car Pi link, the dead-man heartbeat, riding out a cloud |
+| `test_topoff.py` | the battery top-off estimate (learning, self-correction) and the inverter battery checks |
+| `test_addons.py` | add-on tabs: the pass-through behind the login |
+| `test_find_port.py` | port auto: the inverter's adapter against the meter's |
+| `test_review.py` | fixes from a code review: the grid rule first, config fallback, pause handling |
+
+## License
+
+Copyright (C) 2026 The solar_tesla_charger authors.
+
+This program is free software; you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation; either version 2 of the License, or (at your option) any later version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. It switches a car charger on mains wiring: check your own installation, and use it at your own risk. See [`LICENSE`](LICENSE) for the full text.
+
+`tesla-control` is Tesla's own program (Apache-2.0, from [teslamotors/vehicle-command](https://github.com/teslamotors/vehicle-command)); you build it yourself and it is not part of this repository.

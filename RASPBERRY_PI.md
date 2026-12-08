@@ -26,34 +26,40 @@ With the freshly imaged SD card still in your computer, run once:
 bash prepare_card.sh /run/media/$USER/bootfs
 ```
 
-It copies this folder onto the card's boot partition and tells the Pi to install itself on its first boot: wait for Wi-Fi and the internet, install, start the services, and print everything to `solar-install.log` on the boot partition. It also prints the dashboard password and the fallback hotspot password, so write those down. Then put the card in the Pi at the shed and power it up. About five minutes later the dashboard is at `https://shed-pi.local:8443`. Nothing ever needs a screen or keyboard.
+It copies this folder onto the card's boot partition and tells the Pi to install itself on its first boot: wait for Wi-Fi and the internet, install, start the services, and print everything to `solar-install.log` on the boot partition. It also prints the dashboard password and the fallback hotspot password, so write those down. The card's boot partition keeps its copy of the app folder, `config.json`, the password hash, the hotspot password and the car Pi SSH key included, and any computer can read that partition: keep the card as you would keep those. Then put the card in the Pi at the shed and power it up. About five minutes later the dashboard is at `https://shed-pi.local:8443`. Nothing ever needs a screen or keyboard.
 
 ## 3b. Install over SSH
 
-If the Pi is already running, copy the folder over and run the installer:
+If the Pi is already running, log in, get the code into your home folder and run the guided setup:
 
 ```bash
-scp -r solar_tesla_charger YOUR_USER@shed-pi.local:~/
-ssh YOUR_USER@shed-pi.local bash solar_tesla_charger/install.sh
+ssh YOUR_USER@shed-pi.local
+sudo apt install -y git
+git clone https://github.com/brhellman/solar_tesla_charger.git
+cd solar_tesla_charger
+bash setup.sh
 ```
 
-It installs everything, starts both services, and ends by printing the dashboard address and a password:
+The folder has to be `~/solar_tesla_charger`: `update.sh` and the card tools count on that name. `setup.sh` asks for the inverter type, the shed's location, the panels, the battery bank and the car's circuit (Enter keeps the value shown; `--dry-run` only shows what it would save), writes them to `config.json`, and runs `install.sh`. `bash install.sh` by itself asks nothing and starts from the defaults; everything can be changed on the dashboard afterwards.
+
+`install.sh` installs everything, starts both services, and ends by printing the dashboard addresses and a password:
 
 ```
- https://shed-pi.local:8443
- http://192.168.1.40:8080
- Password: amber-00-comet-00
+   https://shed-pi.local:8443
+   https://192.168.1.40:8443
+
+ Password: k7mq-x3wd-9rtp
 ```
 
-You won't need SSH again for normal use. To update the code later, run `./update.sh` from this folder on your computer (or `./update.sh you@192.168.1.50`): it copies only the code, never your `config.json`, password, settings, history or certificates, and restarts the services without stopping a charging car. Do not `scp -r` the whole folder a second time: that would copy your computer's `config.json` (dry-run backend, no car token) over the Pi's. Only when `install.sh` itself changed, run it once more on the Pi.
+You won't need SSH again for normal use. To update the code later, keep a clone on your computer too, `git pull` there, and run `./update.sh` from it (or `./update.sh you@192.168.1.50`): it copies only the code, never your `config.json`, password, settings, history or certificates, and restarts the services without stopping a charging car. Do not `scp -r` a whole folder from your computer over the Pi's: that would copy your computer's `config.json` (dry-run backend, no car token) over the Pi's. Only when `install.sh` itself changed, run it once more on the Pi.
 
 ## What the screen shows when something is wrong
 
 | You see | It means | What to do |
 |---|---|---|
-| Red banner "No inverter data since …" and the battery pill greyed with "as of …" | The Pi stopped hearing the inverter. The charger stops the car after 30 s of this. | Reseat the USB cable at the inverter and the Pi. Settings › Inverter: port "auto". Pi tab › Restart reader. |
+| Red banner "No inverter data since …" and the battery pill greyed with "as of …" | The Pi stopped hearing the inverter. The charger stops the car after 30 s of this. | Reseat the USB cable at the inverter and the Pi. Settings › Inverter connection: Port "auto". Pi tab › Restart inverter reader. |
 | Red banner "The charger is not running" | The charger service died or the Pi just booted. | Pi tab › Restart charger. If it keeps dying, Logs tab › journal. |
-| Red banner "The Pi at the car is unreachable" | The shed Pi cannot SSH to the Pi next to the car. The car cannot be started or stopped. | Power-cycle the car Pi; check it is on the same Wi-Fi (Settings › Car connection › Test connection). |
+| Red banner "The Pi at the car is unreachable" | The shed Pi cannot SSH to the Pi next to the car. The car cannot be started or stopped. | Power-cycle the car Pi; check it is on the same Wi-Fi (Settings › Pair a car › Test connection to the car Pi). |
 | Headline "Holding off: inverter is using the grid" | The inverter switched to grid pass-through (battery low, overload, or the inverter's own setting). The car is kept off. | Check the inverter's output-source setting (SBU) and battery; nothing to do on the Pi. |
 | Gold banner "Solar charging is paused until …" | You pressed Pause. | Resume on the Live tab, or wait for the expiry. |
 | Wi-Fi "shed-pi" appears on your phone | The Pi lost your Wi-Fi for 8 minutes and started its own hotspot. | Join it (password on the Pi tab, or in `hotspot.txt`), open http://10.42.0.1:8080, Pi tab › join your Wi-Fi. |
@@ -69,7 +75,7 @@ The first run also prepares the Pi for life in a shed, so you don't have to:
 - Wi-Fi power saving off, which is what usually makes a remote Pi vanish from the network
 - the Pi 4's hardware watchdog, so a locked-up kernel reboots itself within 15 s (needs one reboot after the first install; the installer says so)
 - automatic security updates every day (`auto_updates.sh`, unattended-upgrades). When an update needs a reboot, the Pi reboots at 03:30 (the car Pi at 03:00), when there is no sun to charge from. Run `sudo ./auto_updates.sh` to set it up again.
-- a systemd watchdog on both services, so a hung loop is restarted after 5 minutes
+- a systemd watchdog on both services, so a hung loop is restarted (the inverter reader after 90 s, the charger after 5 minutes)
 - a network watchdog: no network for 4 minutes bounces Wi-Fi; 8 minutes starts the Pi's own **fallback hotspot** `shed-pi` (password printed by the installer and shown on the Pi tab). Join it from a phone, open `https://10.42.0.1:8443`, and give the Pi a working Wi-Fi network on the Pi tab. Every 10 minutes the hotspot drops to retry the real network.
 - a **Pi tab** on the dashboard: addresses, Wi-Fi signal, temperature, service health, Wi-Fi scan and join, restart services, reboot, shut down. The Logs tab shows the system journal, so inverter cable problems are visible without SSH.
 
@@ -101,7 +107,7 @@ Log in, then:
 - Lost the password: `ssh YOUR_USER@shed-pi.local bash solar_tesla_charger/install.sh --reset-password`
 - Hard off: `sudo systemctl stop solar-tesla`. It stops the car first if the Pi started the session.
 - First boot never came up: put the card back in your computer and read `solar-install.log` on the boot partition.
-- To update the code later, either way works: copy the folder over SSH and run `bash install.sh`, or put the card in your computer, run `prepare_card.sh` again, and boot. The Pi sees that the card changed and re-installs, keeping config, passwords, settings and history.
+- To update the code later, either way works: `./update.sh` from your computer (above), or put the card in your computer, run `prepare_card.sh` again, and boot. The Pi sees that the card changed and re-installs, keeping config, passwords, settings and history.
 
 ## A fixed IP address
 

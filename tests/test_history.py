@@ -90,8 +90,10 @@ def test_events_and_sessions() -> None:
 def test_snapshot_hides_secrets() -> None:
     cfg = json.loads(json.dumps(CONFIG))
     cfg["tesla_api"]["tessie_token"] = "secret-token"
+    cfg.setdefault("notify", {})["ntfy_url"] = "https://ntfy.sh/a-private-topic"  # knowing the topic is reading it
     snap = history.config_snapshot(cfg, {"battery_mode": "sun_only"})
     assert "secret-token" not in json.dumps(snap)
+    assert "a-private-topic" not in json.dumps(snap) and snap["config"]["notify.ntfy_url"] is True
     assert snap["settings"]["battery_mode"] == "sun_only"
 
 

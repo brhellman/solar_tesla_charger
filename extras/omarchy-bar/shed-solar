@@ -100,13 +100,19 @@ get() {  # get <endpoint> <var>: one quick retry, since a fresh network often dr
   _get "$@"
 }
 
+# The Pi signs its own certificate. With the Pi's certificate authority saved as ca.crt in the config
+# folder the Pi is verified, so the session cookie cannot go to another machine that happens to have the
+# same address on someone else's network. Without that file the certificate is not checked.
+TLS=(-k)
+[[ -s $DIR/ca.crt ]] && TLS=(--cacert "$DIR/ca.crt")
+
 _get() {
   local out code
-  out=$(curl -sk --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
+  out=$(curl -s "${TLS[@]}" --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
   code=${out##*$'\n'}
   if [[ $code == 401 ]]; then
     mint || return 2
-    out=$(curl -sk --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
+    out=$(curl -s "${TLS[@]}" --max-time 4 -w '\n%{http_code}' -b "solar_session=$(cat "$TOKEN")" "$BASE/$1") || return 1
     code=${out##*$'\n'}
   fi
   [[ $code == 200 ]] || return 1

@@ -56,7 +56,7 @@ RESTART_MARK_PATH = HERE / "RESTARTING"  # dashboard/update.sh: "the charger com
 CHECK_CAR_PATH = HERE / "CHECK_CAR"  # dashboard: "ask the car what it is doing on the next loop"
 CHECK_ZERO_PATH = HERE / "CHECK_ZERO"  # dashboard: "test the car Pi link now" (plain ssh, the car is not touched)
 FAST_PATH = HERE / "FAST_CHARGE"  # dashboard: "charge as fast as the plug allows, grid or not", until full or unplugged
-VERSION_PATH = HERE / "VERSION"  # written by update.sh / prepare_card.sh from git
+VERSION_PATH = HERE / "VERSION"  # written by update.sh and prepare_card.sh, from git when there is a clone
 
 
 def pause_until() -> float:
@@ -99,9 +99,9 @@ CONTROLLER_STATE_PATH = HERE / "controller_state.json"
 REPORT_PATH = HERE / "weekly_report.txt"
 AUTH_PATH = HERE / "auth.json"
 
-# SSH from this Pi to the car Pi near the car (ble backend). The key pair is
-# made on your computer by zero/prepare_zero_card.sh; the car Pi trusts the
-# public half from its first boot.
+# SSH from this Pi to the car Pi near the car (ble backend). You make the key pair
+# on your computer (BLUETOOTH.md, step 3); zero/prepare_zero_card.sh puts the public
+# half on the car Pi's card, so the car Pi trusts it from its first boot.
 BLE_SSH_KEY = HERE / "zero" / "ble_ssh_key"
 
 
@@ -579,9 +579,11 @@ def set_password(password: str) -> None:
 
 
 def new_password() -> str:
-    """Readable random password, e.g. 'amber-7-river-42'."""
-    words = "amber cedar river maple stone ember falcon harbor meadow comet willow summit otter prairie cobalt".split()
-    return f"{secrets.choice(words)}-{secrets.randbelow(90) + 10}-{secrets.choice(words)}-{secrets.randbelow(90) + 10}"
+    """Random password that is easy to read and type, e.g. 'k7mq-x3wd-9rtp': 12 characters out of 31
+    that are hard to mix up (no 0, 1, i, l or o), about 59 bits. The same function makes the fallback
+    hotspot's Wi-Fi key, which can be guessed offline from a captured handshake, so short will not do."""
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "-".join("".join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
 
 
 def check_password(password: str) -> bool:

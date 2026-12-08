@@ -108,9 +108,11 @@ if [ ! -f auth.json ] || [ "${1:-}" = "--reset-password" ]; then
 fi
 chmod 600 auth.json
 
-step "Let the dashboard restart services, reboot, and manage Wi-Fi (fixed sudo allowlist)"
+step "Let the dashboard restart services, reboot, and manage Wi-Fi (sudo without a password for these only)"
 SYSTEMCTL=$(command -v systemctl)
 RULES="$USER_NAME ALL=(root) NOPASSWD: $SYSTEMCTL restart solar-tesla, $SYSTEMCTL restart sungold-monitor, $SYSTEMCTL reboot, $SYSTEMCTL poweroff"
+# nmcli is allowed with any arguments (scan, join, forget, hotspot): that is all of NetworkManager,
+# stored Wi-Fi passwords included, for this user and for whoever is logged in to the dashboard.
 if command -v nmcli >/dev/null; then
   RULES="$RULES, $(command -v nmcli) *"
 fi

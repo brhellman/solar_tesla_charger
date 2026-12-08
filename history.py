@@ -158,10 +158,18 @@ def event(source: str, kind: str, detail: str, data: dict[str, Any] | None = Non
         print(f"history event not written: {exc}", flush=True)
 
 
+def config_values(config: dict[str, Any]) -> dict[str, Any]:
+    """The system settings as they may be written to the history: tokens reduced to set/not set by
+    config_payload, and the ntfy topic too, because whoever knows that URL can read the notifications.
+    The VIN and the shed's coordinates stay readable; say so before anyone shares history.db."""
+    values = {f["key"]: f["value"] for f in config_payload(config)}
+    values["notify.ntfy_url"] = bool(values.get("notify.ntfy_url"))
+    return values
+
+
 def config_snapshot(config: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Everything that shapes a decision, secrets reduced to set/not set."""
-    system = {f["key"]: f["value"] for f in config_payload(config)}
-    return {"settings": dict(settings), "config": system}
+    return {"settings": dict(settings), "config": config_values(config)}
 
 
 def diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, list[Any]]:
@@ -630,8 +638,8 @@ def report(count: int = 7, sun_min_watts: float = 200) -> str:
                          f"  batt {s['car_from_batt_kwh']:.2f}  ended: {s['ended'] or 'still charging'}")
     lines += [
         "",
-        "If grid import is not zero, check the Sungold charger source (solar only)",
-        "and the back-to-grid voltage, which must sit below batteries.hard_stop_volts.",
+        "Grid use for the shed itself is normal. If the car charged from the grid, check the inverter's",
+        "back-to-grid voltage, which must sit below batteries.hard_stop_volts.",
     ]
     return "\n".join(lines) + "\n"
 

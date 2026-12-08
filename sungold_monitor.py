@@ -1073,8 +1073,7 @@ class Handler(BaseHTTPRequestHandler):
                     shutil.copy2(CONFIG_PATH, CONFIG_BACKUP_PATH)  # the copy load_config falls back to
                     os.chmod(CONFIG_BACKUP_PATH, 0o600)
                 write_json_atomic(CONFIG_PATH, after)
-                changes = history.diff({f["key"]: f["value"] for f in config_payload(before)},
-                                       {f["key"]: f["value"] for f in config_payload(after)})
+                changes = history.diff(history.config_values(before), history.config_values(after))
                 if changes:
                     history.event("dashboard", "config", "config changed: " + history.describe_diff(changes), changes)
                 self._json({"system": config_payload(load_config())})

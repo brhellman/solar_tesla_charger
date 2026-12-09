@@ -17,7 +17,7 @@ import json
 import threading
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -143,6 +143,22 @@ def expected_watts(now: float | None = None) -> float | None:
     if t1 - t0 > 7200:
         return None
     return float(w0 + (w1 - w0) * (now - t0) / (t1 - t0))
+
+
+def surplus_wh(base_watts: float, now: float | None = None) -> float | None:
+    """Wh the array should still make today above base_watts (what the shed itself draws), by the latest
+    forecast; None without one. The charger asks before the battery lends to the car: is there sun left
+    to pay it back?"""
+    now = time.time() if now is None else now
+    if expected_watts(now) is None:
+        return None
+    end = (datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
+    total, step, t = 0.0, 600.0, now
+    while t < end:
+        span = min(step, end - t)
+        total += max(0.0, (expected_watts(t + span / 2) or 0.0) - base_watts) * span / 3600
+        t += span
+    return total
 
 
 def sun_elevation(lat: float, lon: float, now: float | None = None) -> float:

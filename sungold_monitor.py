@@ -1089,12 +1089,28 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": True}, headers=self._cookie(make_session(), SESSION_DAYS * 86400))
             elif path == "/api/settings":
                 config = load_config()
+                before = load_settings(config)
+                # A page loaded before a setting existed saves without it: keep what is saved (the excess
+                # sun only switch and its lending band), not the default.
+                body = {**{k: before[k] for k in ("excess_only", "excess_lend_percent") if k not in body}, **body}
                 clean = validate_settings(body, config)
-                changes = history.diff(load_settings(config), clean)
+                changes = history.diff(before, clean)
                 write_json_atomic(SETTINGS_PATH, clean)
                 if changes:
                     history.event("dashboard", "settings", "settings changed: " + history.describe_diff(changes), changes)
                 self._json(clean)
+            elif path == "/api/excess":
+                # The Live tab's switch: one setting flipped, every other one left as saved.
+                config = load_config()
+                before = load_settings(config)
+                if common.SETTINGS_PROBLEM:  # running on the defaults: writing those back would lose the saved file
+                    raise ValueError(common.SETTINGS_PROBLEM)
+                on = bool(body.get("on"))
+                if on != before["excess_only"]:
+                    write_json_atomic(SETTINGS_PATH, {**before, "excess_only": on})
+                    history.event("dashboard", "settings", f"excess sun only switched {'on' if on else 'off'} on the Live tab",
+                                  {"excess_only": [not on, on]})
+                self._json({"excess_only": on})
             elif path == "/api/pause":
                 was = PAUSE_PATH.exists()
                 if body.get("paused"):

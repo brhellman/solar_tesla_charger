@@ -83,6 +83,17 @@ STEP_PASS, STEP_FAIL = 0.5, 0.2  # share of the expected change seen: at least P
 STEP_FAILS_TO_DECIDE = 2  # failed checks in a row before the car is taken to be on another circuit
 METER_FRESH_SECONDS = 30  # a car-circuit meter reading older than this is ignored, like inverter data
 SUN_UP_DEGREES = 10  # sun height that counts as daylight when neither PV nor the forecast can say
+# "Excess sun only" (the Live tab's switch, see policy_settings): a session lasts while the surplus covers this
+# share of the car's smallest draw. Not all of it: with a full battery the panels are throttled to the load, so
+# the surplus reads as just what the car draws, give or take the meters.
+EXCESS_KEEP_SHARE = 0.9
+# The lending band (excess_lend_percent): a full battery lends only when the forecast leaves this many times
+# the band in sun above the shed's own draw for the rest of the day, so the sun pays it back, not the grid.
+EXCESS_LEND_REPAY = 1.5
+# Excess sun only: after a session ended for lack of sun, a start on a sun that cannot be seen (full battery)
+# waits this long, and twice as long after each further session that ended as quickly, up to the cap.
+EXCESS_TRIAL_RETRY_SECONDS = 900
+EXCESS_TRIAL_RETRY_MAX_SECONDS = 7200
 FULL_BATTERY_SOC = 99  # from here up the inverter throttles the panels: spare solar is invisible until the car draws it
 CHARGING_REFRESH_SECONDS = 300  # ask a charging car what it is doing this often (a car-circuit meter notices a stop sooner)
 METER_RECHECK = (3.0, 3)  # a meter that misses a charging car: read it again this often (s) and this many times first
@@ -190,6 +201,8 @@ class ControllerState:
     last_heartbeat: float = 0.0  # when the car Pi last heard from us outside a car command (dead-man stop)
     meter_low_since: float = 0.0  # the car outlet has read (nearly) nothing since then while we think the car charges
     low_since: float = 0.0  # the surplus has been below keep_watts since then while charging (a cloud)
+    last_low_stop: float = 0.0  # when a session was last stopped for lack of sun (excess sun only: a trial start waits a while)
+    low_stops: int = 0  # short sessions in a row that ended that way: each doubles the wait
     away_idle_since: float = 0.0  # the car is away and nothing car-sized has drawn since then while we think it charges
     # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
     # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
@@ -730,6 +743,47 @@ def sun_up(plant: Plant, config: dict[str, Any], settings: dict[str, Any], now: 
     return False
 
 
+def policy_settings(settings: dict[str, Any], state: ControllerState, config: dict[str, Any]) -> dict[str, Any]:
+    """The settings the policy runs on. "Excess sun only" lays a stricter policy over whichever battery mode
+    is chosen, and switching it off brings that mode back untouched. While it is on the car's amps follow the
+    PV surplus as in sun_only, the battery adds nothing by policy (bonus tier included), a start needs a surplus
+    that covers the car's smallest draw, and a session ends once the surplus has covered less than
+    EXCESS_KEEP_SHARE of that draw for the low-sun grace. What the battery still gives is that small gap, the
+    minutes a cloud takes, and the rounding; its floors hold as before. Safe to apply twice."""
+    if not settings.get("excess_only"):
+        return settings
+    least = int(settings["min_amps"]) * watts_per_amp(state, config)
+    return {**settings, "battery_mode": "sun_only", "battery_assist_watts": 0, "bonus_assist_watts": 0,
+            "start_watts": max(float(settings["start_watts"]), least),
+            "keep_watts": max(float(settings["keep_watts"]), EXCESS_KEEP_SHARE * least)}
+
+
+def excess_lend(plant: Plant, state: ControllerState, config: dict[str, Any], settings: dict[str, Any],
+                ok: bool, pv_surplus: float) -> tuple[float, str]:
+    """Excess sun only with a lending band: the watts the battery adds, and words for the reason.
+    Sun below the car's smallest draw cannot go to the car, and a full battery cannot take it either, so it
+    is thrown away. Inside the band (from full down to 100 - excess_lend_percent) the battery makes up what
+    the surplus lacks to the car's smallest draw; the amps still follow the sun. At the band's end the car
+    stops, the sun refills the battery and the next round starts from full (see decide)."""
+    band, soc = float(settings.get("excess_lend_percent") or 0), plant.battery_soc
+    if not ok or band <= 0 or soc is None:
+        return 0.0, ""
+    if soc <= 100 - band:
+        return 0.0, f", lending ended at {100 - band:g}%"
+    least = int(settings["min_amps"]) * watts_per_amp(state, config)
+    return max(0.0, least - pv_surplus), f", lending to {100 - band:g}%"
+
+
+def bank_wh(config: dict[str, Any]) -> float:
+    batteries = config["batteries"]
+    return float(batteries["count"]) * float(batteries["amp_hours_each"]) * float(batteries["nominal_volts"])
+
+
+def mode_name(settings: dict[str, Any]) -> str:
+    """The policy in force by name, for the dashboard and the history."""
+    return "excess_only" if settings.get("excess_only") else str(settings.get("battery_mode"))
+
+
 def budget(
     plant: Plant, state: ControllerState, config: dict[str, Any], settings: dict[str, Any], now: float | None = None
 ) -> tuple[float, float, bool, str]:
@@ -759,6 +813,9 @@ def budget(
         if ok and not sun_up(plant, config, settings, time.time() if now is None else now):
             ok, why = False, "sun is down"
         assist = float(settings["bonus_assist_watts"]) if ok else 0.0
+        if settings.get("excess_only"):
+            assist, note = excess_lend(plant, state, config, settings, ok, pv_surplus)
+            why += note
         return pv_surplus, assist, ok, reason + f", bonus: {why}, assist {assist:.0f} W"
     if mode == "drain":
         ok, why = True, "above hard floor"
@@ -772,7 +829,11 @@ def budget(
     if ok and mode == "sun_only" and not sun_up(plant, config, settings, time.time() if now is None else now):
         ok, why = False, "sun is down"  # by PV, the forecast or the sun's height: a full battery throttles PV to nothing
     assist = float(settings["battery_assist_watts"]) if ok else 0.0
-    return pv_surplus, assist, ok, reason + f", battery {mode}: {why}, assist {assist:.0f} W"
+    if settings.get("excess_only"):
+        assist, note = excess_lend(plant, state, config, settings, ok, pv_surplus)
+        why += note
+    policy = "excess sun only" if settings.get("excess_only") else f"battery {mode}"
+    return pv_surplus, assist, ok, reason + f", {policy}: {why}, assist {assist:.0f} W"
 
 
 def floor_soc(state: ControllerState, settings: dict[str, Any]) -> int:
@@ -829,6 +890,7 @@ def decide(
             return Decision("stop", 0, 0, why, "limit")
         return Decision("hold", 0, 0, why, "car")
 
+    settings = policy_settings(settings, state, config)  # excess sun only: stricter numbers from here on
     per_amp = watts_per_amp(state, config)
     min_amps, max_amps = int(settings["min_amps"]), int(settings["max_amps"])
 
@@ -866,12 +928,34 @@ def decide(
     # probe waits a while after that.
     full = plant.battery_soc is not None and plant.battery_soc >= FULL_BATTERY_SOC and sun_up(plant, config, settings, now)
     trial = "bonus" if state.bonus and ok else "full battery hides the sun" if full and ok else ""
+    if trial and not state.charging and settings.get("excess_only"):
+        # A trial start runs the car on the battery until the sun shows. Excess sun only does not try one
+        # soon after a session that ended for lack of sun (a start, five minutes on the battery and a stop,
+        # all afternoon). Without a lending band it also needs a forecast that can carry the car's smallest
+        # draw. With one the battery is meant to help, so the question is whether the sun will pay it back:
+        # the forecast must leave enough above the shed's own draw for the rest of the day.
+        band = float(settings.get("excess_lend_percent") or 0)
+        expected = forecast.expected_watts(now)
+        retry = min(EXCESS_TRIAL_RETRY_MAX_SECONDS, EXCESS_TRIAL_RETRY_SECONDS * 2 ** max(0, state.low_stops - 1))
+        wait = state.last_low_stop + retry - now if state.last_low_stop else 0.0
+        lend, need = bank_wh(config) * band / 100, bank_wh(config) * band / 100 * EXCESS_LEND_REPAY
+        spare = forecast.surplus_wh(plant.pv_watts - pv_surplus, now) if band > 0 else None
+        if band > 0 and spare is not None and spare < need:
+            trial, reason = "", reason + (f" | no trial start: the forecast leaves {spare:.0f} Wh of spare sun today, "
+                                          f"too little to pay back the {lend:.0f} Wh the battery would lend")
+        elif band <= 0 and expected is not None and expected < settings["start_watts"]:
+            trial, reason = "", reason + f" | no trial start: forecast {expected:.0f} W is below the car's minimum {settings['start_watts']:.0f} W"
+        elif wait > 0:
+            trial, reason = "", reason + f" | no trial start: too little sun at the last try, next one in {math.ceil(wait / 60)} min"
     probe = (bool(trial) and plant.battery_watts is not None and plant.battery_watts >= -BONUS_PROBE_DRAIN_WATTS
              and now - state.last_amp_down >= BONUS_PROBE_BACKOFF_SECONDS)
     # A cloud is ridden out on the battery before a stop: the inverter's PV sweeps blink to near zero
     # for a moment every half hour, and clouds can pass in a few minutes. Only while the policy
     # lets the battery help: below its floor the battery is kept for the shed and the stop is at once.
-    if state.charging and ok and available < settings["keep_watts"]:
+    # Excess sun only counts the time the sun itself has been short: when the battery has lent its share the
+    # stop comes at once, not after another grace on the battery.
+    lean = basis if settings.get("excess_only") else available
+    if state.charging and ok and lean < settings["keep_watts"]:
         state.low_since = state.low_since or now
     else:
         state.low_since = 0.0
@@ -879,6 +963,11 @@ def decide(
     decision = _decide_amps(state, settings, basis, steady, available, amps_for, cooled, amp_cooled, min_amps, reason,
                             trial=trial, probe=probe, low_for=low_for, peak=peak, grace=ok)
     decision.policy_ok = ok
+    if decision.action == "stop" and decision.tag == "stop":
+        if state.last_low_stop <= state.last_start_stop:  # counted once per session, however often the stop is retried
+            quick = now - state.last_start_stop < EXCESS_TRIAL_RETRY_SECONDS
+            state.low_stops = state.low_stops + 1 if quick else 1
+        state.last_low_stop = now
     return decision
 
 
@@ -961,6 +1050,7 @@ class Controller:
         self.meter_warned = 0.0  # last "check the clamp" event, so a disagreeing meter is said once an hour
         self.step: dict[str, Any] | None = None  # an amp-step check waiting for the car's next answer
         self.settings: dict[str, Any] = load_settings(config)
+        self.excess: bool | None = None  # the excess-sun-only switch as last seen, to notice it being flipped
 
     @staticmethod
     def _tesla_key(config: dict[str, Any]) -> str:
@@ -1416,6 +1506,7 @@ class Controller:
         if probe.car_soc is not None and probe.car_soc >= car_limit(probe, self.settings):
             return False
         probe.car_ready, probe.charging, probe.amps = True, False, 0
+        probe.last_low_stop, probe.low_stops = state.last_low_stop, state.low_stops
         return decide(plant, probe, self.config, self.settings, deque(), now).tag in {"start", "cooldown"}
 
     def refresh_car(self, now: float) -> bool:
@@ -1862,6 +1953,13 @@ class Controller:
                 self.event("service", f"car connection settings changed; backend is now {self.tesla.backend}")
         now = time.time()
         state = self.state
+        # Excess sun only: the policy below runs on stricter numbers. self.settings stays as saved.
+        settings = policy_settings(settings, state, config)
+        excess = bool(settings.get("excess_only"))
+        if self.excess is not None and excess != self.excess:
+            log(f"excess sun only switched {'on: only the surplus goes to the car' if excess else 'off: battery policy ' + settings['battery_mode']}")
+            self.history.clear()  # the smoothing window holds surplus figures of the other policy
+        self.excess = excess
 
         if self._safety_first(now):
             return
@@ -2020,7 +2118,7 @@ class Controller:
             load=round(plant.load_watts) if plant and plant.load_watts is not None else None,
             car_meter=None if metered(plant) is None else round(metered(plant)),
             car_soc=state.car_soc, car_limit=state.car_limit,
-            battery_mode="bonus" if state.bonus else self.settings.get("battery_mode"),
+            battery_mode="bonus" if state.bonus else mode_name(self.settings),
         )
         if len(self.cars) > 1:
             data.setdefault("car", self.car_name())
@@ -2030,6 +2128,7 @@ class Controller:
         self, plant: Plant | None, decision: Decision, settings: dict[str, Any], result: str, paused: str, now: float
     ) -> None:
         state = self.state
+        settings = policy_settings(settings, state, self.config)  # the start and keep watts shown are the ones in force
         # Log every command, every change of situation, and a heartbeat.
         if decision.action not in {"hold", "paused"} or decision.tag != self.last_tag or now - self.last_log >= 300 or result:
             pv = f"pv={plant.pv_watts:5.0f}W soc={plant.battery_soc}" if plant else "pv=?"
@@ -2052,7 +2151,9 @@ class Controller:
                 "since": self.tag_since,
                 "start_watts": settings["start_watts"],
                 "keep_watts": settings["keep_watts"],
-                "battery_mode": settings["battery_mode"],
+                "battery_mode": mode_name(settings),
+                "excess_only": bool(settings.get("excess_only")),
+                "excess_lend_percent": settings.get("excess_lend_percent", 0) if settings.get("excess_only") else 0,
                 "backend": self.tesla.backend,
                 "source": plant.source if plant else "",
                 "data_age_seconds": round(plant.age_seconds, 1) if plant else None,

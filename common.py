@@ -83,10 +83,11 @@ def fast_floor_soc() -> int:
 
 
 def markers_signature() -> tuple[Any, ...]:
-    """What the dashboard's buttons leave behind (pause, fast charge, check car, retry the car Pi): the charger loop
-    wakes early when this changes, so a button acts within a second instead of a whole loop."""
+    """What the dashboard's buttons leave behind (pause, fast charge, check car, retry the car Pi, and saved
+    settings such as the excess-sun-only switch): the charger loop wakes early when this changes, so a button
+    acts within a second instead of a whole loop."""
     out = []
-    for path in (PAUSE_PATH, FAST_PATH, CHECK_CAR_PATH, CHECK_ZERO_PATH):
+    for path in (PAUSE_PATH, FAST_PATH, CHECK_CAR_PATH, CHECK_ZERO_PATH, SETTINGS_PATH):
         try:
             out.append(path.stat().st_mtime_ns)
         except OSError:
@@ -173,6 +174,9 @@ NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
     "smooth_seconds": (60, 0, 600, "Sun must hold this long before starting or raising amps (s)"),
     "low_sun_grace_seconds": (300, 0, 1800, "Low sun must last this long before stopping (s)"),
     "inverter_poll_seconds": (5, 2, 60, "Read the inverter every (s)"),
+    # Excess sun only: a full battery throttles the panels, so sun below the car's smallest draw is thrown away.
+    # With a band the battery lends the car the difference from full down to 100 - band, and the sun pays it back.
+    "excess_lend_percent": (5, 0, 50, "Excess sun only: a full shed battery may lend the car this much of its charge (%, 0 = none)"),
     # Bonus tier: when the shed battery is full, spare solar may take the car past its normal limit.
     "bonus_car_limit": (80, 50, 100, "Bonus: car charge limit (%)"),
     "bonus_shed_soc": (100, 50, 100, "Bonus: starts when the shed battery reaches (%)"),
@@ -189,6 +193,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "inverter_port": "auto",
     "inverter_check_crc": True,
     "bonus_enabled": False,
+    # The Live tab's switch: only the sun's surplus goes to the car, whatever the battery mode says (charger.policy_settings).
+    "excess_only": False,
     **{key: spec[0] for key, spec in NUMERIC_SETTINGS.items()},
 }
 
@@ -269,6 +275,7 @@ def validate_settings(data: dict[str, Any], config: dict[str, Any]) -> dict[str,
     clean["inverter_port"] = port
     clean["inverter_check_crc"] = bool(data.get("inverter_check_crc", True))
     clean["bonus_enabled"] = bool(data.get("bonus_enabled", False))
+    clean["excess_only"] = bool(data.get("excess_only", False))
     for key, (default, low, high, _label) in NUMERIC_SETTINGS.items():
         value = data.get(key, default)
         try:

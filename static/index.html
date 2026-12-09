@@ -118,6 +118,7 @@
   .btn:hover { filter: brightness(1.1); }
   h3 { margin: 1rem 0 0.5rem; font-size: 0.8rem; color: var(--gold-soft); letter-spacing: 0.06em; text-transform: uppercase; }
   .btn.ghost { background: transparent; color: var(--gold-soft); border: 1px solid rgba(212,160,23,0.5); }
+  .btn.ghost.on { background: var(--gold); color: #1a1404; border-color: var(--gold); }
   .hint { color: var(--muted); font-size: 0.8rem; }
   .kv { display: grid; grid-template-columns: 1fr 1fr; gap: 0.7rem 1rem; margin-top: 0.7rem; }
   @media (min-width: 700px) { .kv { grid-template-columns: repeat(3, 1fr); } }
@@ -347,6 +348,7 @@
     <div class="panel" style="margin-top:0.75rem">
       <div class="row" style="justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem">
         <span><span class="k">Charger</span> <span class="hint" id="ctl"></span></span>
+        <button class="btn ghost" id="excessbtn" onclick="toggleExcess()" title="On: only the sun's surplus goes to the car. The amps follow the sun and nothing starts at night. A full shed battery may lend the car a few percent so weak sun is not thrown away (Settings), and the sun pays it back. Off: the battery mode in Settings is back.">Excess sun only: off</button>
         <span class="nw"><select class="inline" id="pausefor" title="How long to pause"><option value="1">for 1 hour</option><option value="3">for 3 hours</option><option value="tomorrow">until tomorrow 7:00</option><option value="0">until I resume</option></select><button class="btn ghost" id="pausebtn" onclick="togglePause()">Pause</button><select class="inline" id="fastfor" style="margin-left:0.4rem" title="How far a fast charge may go"><option value="0">until full, grid if needed</option></select><button class="btn ghost" id="fastbtn" onclick="toggleFast()" title="Charge as fast as the plug allows: until the car is full (from the grid if needed), or from the shed alone until its battery is down to the level you pick">Fast charge</button></span>
       </div>
       <div class="headline" id="headline">&hellip;</div>
@@ -433,6 +435,14 @@
         </div>
         <div class="hint" id="porthint"></div>
         <div class="k" style="margin-top:0.4rem">Car charging</div>
+        <label style="display:flex; gap:0.5rem; align-items:center">
+          <input type="checkbox" id="excess_only" style="width:auto"> Excess sun only: just the sun's surplus goes to the car (the same switch as on the Live tab)</label>
+        <div class="fields" id="excess-fields"></div>
+        <div class="hint">While it is on, the amps follow the sun, nothing starts at night, and "Battery use" and the two battery assist numbers below wait.
+        Sun below the car's smallest draw (5 A) cannot go to the car, and a full battery cannot take it either. So a full battery may lend: the car runs
+        at its smallest draw, the battery makes up the difference down to 100 minus this many percent, then the car stops and the sun refills the battery.
+        It lends only while the forecast shows enough spare sun left today to pay it back. 0 = never. The battery's start and stop levels still apply:
+        the car gets nothing until the shed battery is at "Battery SOC needed to start". Off, everything below is back as saved.</div>
         <label>Battery use<select id="battery_mode"></select></label>
         <div class="hint" id="modehint"></div>
         <div class="fields" id="fields"></div>
@@ -700,16 +710,20 @@ function headline(st, chargerStale) {
   if (tag === 'no_data') return 'No inverter data' + since;
   if (tag === 'hard') return (st.charging ? 'Stopping: ' : 'Holding off: ') + r.replace(/^(HARD STOP|holding off): /, '') + since;
   if (tag === 'car') return ((st.cars || []).length > 1 ? esc(st.car_name || 'Car') : 'Car') + ' ' + carWords(st) + since;
-  if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + since;
+  const lendTo = st.excess_only && st.excess_lend_percent ? 100 - st.excess_lend_percent : 0;
+  const xs = st.excess_only ? ' <small>excess sun only' + (st.charging && r.includes(', lending to ') ? ', battery may lend down to ' + lendTo + ' %' : '') + '</small>' : '';
+  if (tag === 'low' && r.includes(' | no trial start: ')) return 'Waiting for sun <small>' + esc(r.split(' | no trial start: ').pop().split(' | ')[0]) + (st.excess_only ? ', excess sun only' : '') + '</small>' + since;
+  if (tag === 'low') return 'Waiting for sun: ' + Math.round(st.surplus_watts || 0) + ' W surplus, needs ' + Math.round(st.start_watts || 0) + ' W' + (lendTo ? ', or a full shed battery to lend' : '') + xs + since;
   if (tag === 'floor') return (st.charging ? 'Stopping: ' : 'Waiting: ') + 'shed battery below its floor, the sun refills it first' + (st.battery_soc != null ? ' <small>now ' + Math.round(st.battery_soc) + ' %</small>' : '') + since;
   if (tag === 'cooldown') return (st.charging ? 'Would stop, waiting out the cooldown' : 'Enough sun, waiting out the start/stop cooldown') + since;
   if (tag === 'dip') return 'Cloud: riding it out on the battery at ' + (st.amps || 0) + ' A <small>' + esc(r.split(' | ').pop()) + '</small>' + since;
+  if (tag === 'stop' && r.includes(', lending ended')) return 'Stopping: the shed battery has lent its share (down to ' + lendTo + ' %), the sun refills it';
   if (tag === 'stop') return 'Stopping: not enough sun (below ' + Math.round(st.keep_watts || 0) + ' W)';
   if (tag === 'limit') return 'Stopping: the car is at its ' + (st.car_limit_held || '') + ' % limit';
   if (tag === 'bonus') return 'Shed battery full: raising the car limit for bonus solar';
   if (tag === 'limit_reset') return 'Setting the car limit back to ' + (st.car_limit_wanted || '') + ' %';
   if (st.charging && st.bonus) return 'Bonus charging at ' + st.amps + ' A <small>shed full, spare solar to ' + (st.car_limit_held || '') + ' %' + (st.policy_ok === false ? ', battery policy is blocking' : '') + '</small>' + since;
-  if (st.charging) return 'Charging at ' + st.amps + ' A' + (st.policy_ok === false ? ' <small>sun only, battery policy is blocking</small>' : '') + since;
+  if (st.charging) return 'Charging at ' + st.amps + ' A' + (st.policy_ok === false ? ' <small>sun only, battery policy is blocking</small>' : xs) + since;
   return (st.action || '') + since;
 }
 function carWords(st) {
@@ -857,7 +871,11 @@ async function tick() {
     if (fastPending !== null && fast === fastPending) fastPending = null;
     $('fastbtn').textContent = fastPending !== null ? (fastPending ? 'Starting…' : 'Stopping…') : (fast ? 'Stop fast charge' : 'Fast charge');
     $('fastfor').style.display = fast ? 'none' : '';
-    $('ctl').textContent = (st.battery_mode || '').replace('_', ' ') + (st.bonus ? ' + bonus' : (st.bonus_enabled ? ' \u00b7 bonus armed' : '')) + ' \u00b7 ' + (st.backend || '');
+    if (excessPending !== null && (!!st.excess_only === excessPending || Date.now() - excessPendingAt > 15000)) excessPending = null;
+    excess = excessPending !== null ? excessPending : !!st.excess_only;  // the switch is saved at once; the charger follows within a second
+    $('excessbtn').textContent = 'Excess sun only: ' + (excess ? 'on' : 'off');
+    $('excessbtn').classList.toggle('on', excess);
+    $('ctl').textContent = (st.excess_only ? 'excess sun only' : (st.battery_mode || '').replace('_', ' ')) + (st.bonus ? ' + bonus' : (st.bonus_enabled ? ' \u00b7 bonus armed' : '')) + ' \u00b7 ' + (st.backend || '');
     $('headline').innerHTML = headline(st, chargerStale) + (st.busy && !chargerStale ? ' <small>· ' + esc(st.busy) + '…</small>' : '');
     $('headline').className = 'headline' + (chargerStale || st.tag === 'hard' || st.tag === 'no_data' || zeroDown ? ' bad' : '');
     $('reason').textContent = (st.reason || '') + (st.last_error ? '  |  ' + st.last_error : '');
@@ -875,6 +893,20 @@ async function togglePause() {
   setTimeout(tick, 2500);
 }
 let fast = false, fastPending = null, pausePending = null;
+let excess = false, excessPending = null, excessPendingAt = 0;
+async function toggleExcess() {
+  const btn = $('excessbtn');
+  btn.disabled = true;
+  try {
+    const saved = await postJSON('/api/excess', {on: !excess});
+    excessPending = !!saved.excess_only; excessPendingAt = Date.now();
+    if (schema) { schema.settings.excess_only = excessPending; $('excess_only').checked = excessPending; }  // the Settings tab, if it is loaded
+  } catch (e) { alert(e.message); }
+  btn.disabled = false;
+  tick();
+  setTimeout(tick, 1200);
+  setTimeout(tick, 3000);
+}
 for (const n of [90, 80, 70, 60, 50, 40, 30, 20]) {
   const o = document.createElement('option'); o.value = n; o.textContent = 'from the shed until its battery is at ' + n + ' %';
   $('fastfor').appendChild(o);
@@ -1091,12 +1123,14 @@ async function loadSettings() {
   $('inverter_port').value = schema.settings.inverter_port;
   $('inverter_check_crc').checked = schema.settings.inverter_check_crc;
   $('porthint').textContent = schema.ports.length ? 'Detected: ' + schema.ports.join(', ') : 'No inverter cable detected right now.';
-  const field = ([k, f]) => '<label>' + f.label.replace(/^Bonus: /, '') + '<input type="number" step="any" id="f-' + k + '" min="' + f.min + '" max="' + f.max +
+  const field = ([k, f]) => '<label>' + f.label.replace(/^(Bonus|Excess sun only): /, '') + '<input type="number" step="any" id="f-' + k + '" min="' + f.min + '" max="' + f.max +
     '" value="' + schema.settings[k] + '"></label>';
   const entries = Object.entries(schema.fields);
-  $('fields').innerHTML = entries.filter(([k]) => !k.startsWith('bonus_')).map(field).join('');
+  $('fields').innerHTML = entries.filter(([k]) => !k.startsWith('bonus_') && !k.startsWith('excess_')).map(field).join('');
+  $('excess-fields').innerHTML = entries.filter(([k]) => k.startsWith('excess_')).map(field).join('');
   $('bonus-fields').innerHTML = entries.filter(([k]) => k.startsWith('bonus_')).map(field).join('');
   $('bonus_enabled').checked = !!schema.settings.bonus_enabled;
+  $('excess_only').checked = !!schema.settings.excess_only;
   let html = '', group = '';
   for (const f of schema.system) {
     if (f.group !== group) {
@@ -1179,7 +1213,8 @@ async function logout() {
 async function save(ev) {
   ev.preventDefault();
   const body = {battery_mode: $('battery_mode').value, inverter_port: $('inverter_port').value,
-                inverter_check_crc: $('inverter_check_crc').checked, bonus_enabled: $('bonus_enabled').checked};
+                inverter_check_crc: $('inverter_check_crc').checked, bonus_enabled: $('bonus_enabled').checked,
+                excess_only: $('excess_only').checked};
   for (const k of Object.keys(schema.fields)) body[k] = Number($('f-' + k).value);
   note('msg', 'Saving\u2026');
   try {

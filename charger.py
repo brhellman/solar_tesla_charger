@@ -749,11 +749,15 @@ def policy_settings(settings: dict[str, Any], state: ControllerState, config: di
     PV surplus as in sun_only, the battery adds nothing by policy (bonus tier included), a start needs a surplus
     that covers the car's smallest draw, and a session ends once the surplus has covered less than
     EXCESS_KEEP_SHARE of that draw for the low-sun grace. What the battery still gives is that small gap, the
-    minutes a cloud takes, and the rounding; its floors hold as before. Safe to apply twice."""
+    minutes a cloud takes, and the rounding; its floors hold as before, except that a start level (and the
+    bonus tier's) of 100 is met at FULL_BATTERY_SOC: from there the panels are already throttled, and under
+    a steady shed load the reading can sit at 99 for hours. Safe to apply twice."""
     if not settings.get("excess_only"):
         return settings
     least = int(settings["min_amps"]) * watts_per_amp(state, config)
     return {**settings, "battery_mode": "sun_only", "battery_assist_watts": 0, "bonus_assist_watts": 0,
+            "battery_min_soc": min(settings["battery_min_soc"], FULL_BATTERY_SOC),
+            "bonus_shed_soc": min(settings["bonus_shed_soc"], FULL_BATTERY_SOC),
             "start_watts": max(float(settings["start_watts"]), least),
             "keep_watts": max(float(settings["keep_watts"]), EXCESS_KEEP_SHARE * least)}
 
@@ -772,6 +776,17 @@ def excess_lend(plant: Plant, state: ControllerState, config: dict[str, Any], se
         return 0.0, f", lending ended at {100 - band:g}%"
     least = int(settings["min_amps"]) * watts_per_amp(state, config)
     return max(0.0, least - pv_surplus), f", lending to {100 - band:g}%"
+
+
+def lend_blocker(plant: Plant, config: dict[str, Any], settings: dict[str, Any], pv_surplus: float, now: float) -> str:
+    """Excess sun only with a lending band: why a full battery should not lend right now ('' = it may).
+    The forecast must leave EXCESS_LEND_REPAY times the band in sun above the shed's own draw for the rest
+    of the day, so the sun pays the battery back and not the grid. No forecast: no objection."""
+    lend = bank_wh(config) * float(settings.get("excess_lend_percent") or 0) / 100
+    spare = forecast.surplus_wh(plant.pv_watts - pv_surplus, now)
+    if spare is None or spare >= lend * EXCESS_LEND_REPAY:
+        return ""
+    return f"the forecast leaves {spare:.0f} Wh of spare sun today, too little to pay back the {lend:.0f} Wh the battery would lend"
 
 
 def bank_wh(config: dict[str, Any]) -> float:
@@ -938,11 +953,9 @@ def decide(
         expected = forecast.expected_watts(now)
         retry = min(EXCESS_TRIAL_RETRY_MAX_SECONDS, EXCESS_TRIAL_RETRY_SECONDS * 2 ** max(0, state.low_stops - 1))
         wait = state.last_low_stop + retry - now if state.last_low_stop else 0.0
-        lend, need = bank_wh(config) * band / 100, bank_wh(config) * band / 100 * EXCESS_LEND_REPAY
-        spare = forecast.surplus_wh(plant.pv_watts - pv_surplus, now) if band > 0 else None
-        if band > 0 and spare is not None and spare < need:
-            trial, reason = "", reason + (f" | no trial start: the forecast leaves {spare:.0f} Wh of spare sun today, "
-                                          f"too little to pay back the {lend:.0f} Wh the battery would lend")
+        unpaid = lend_blocker(plant, config, settings, pv_surplus, now) if band > 0 else ""
+        if unpaid:
+            trial, reason = "", reason + f" | no trial start: {unpaid}"
         elif band <= 0 and expected is not None and expected < settings["start_watts"]:
             trial, reason = "", reason + f" | no trial start: forecast {expected:.0f} W is below the car's minimum {settings['start_watts']:.0f} W"
         elif wait > 0:
@@ -1402,6 +1415,9 @@ class Controller:
             return "car not known to be plugged in"
         if state.car_soc >= settings["bonus_car_limit"]:
             return "car already at the bonus limit"
+        if settings.get("excess_only") and float(settings.get("excess_lend_percent") or 0) > 0:
+            # Excess sun only with a lending band: weak sun is what the band is for. The question is the payback.
+            return lend_blocker(plant, self.config, settings, budget(plant, state, self.config, settings, now)[0], now)
         expected = forecast.expected_watts(now)
         if expected is not None and expected < settings["start_watts"]:
             return f"forecast {expected:.0f} W is below the start level"  # a trial start would only drain the battery

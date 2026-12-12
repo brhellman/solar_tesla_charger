@@ -135,6 +135,12 @@ def test_a_trial_start_is_not_repeated_all_afternoon() -> None:
         charger.forecast.expected_watts = lambda now=None: LEAST - 100.0
         d = charger.decide(full, st, CONFIG, cfg, deque(), NOON)
         assert d.action == "hold" and d.tag == "low" and "no trial start: forecast" in d.reason, d
+        # A start level of 100 is met at 99: the panels are throttled from there. Not at 98, and not with the switch off.
+        charger.forecast.expected_watts = lambda now=None: 1500.0
+        assert charger.decide(plant(0, 0, soc=99), st, CONFIG, cfg, deque(), NOON).action == "start"
+        assert charger.decide(plant(0, 0, soc=98), st, CONFIG, cfg, deque(), NOON).tag == "floor"
+        assert charger.decide(plant(0, -200, soc=99, pv=0), st, CONFIG, user(battery_min_soc=100, excess_only=False), deque(), NOON).tag == "floor"
+        charger.forecast.expected_watts = lambda now=None: LEAST - 100.0
         # Without the switch the try goes ahead as before.
         d = charger.decide(full, st, CONFIG, settings(battery_mode="sun_only", bonus_enabled=False), deque(), NOON)
         assert d.action == "start", d
@@ -223,6 +229,41 @@ def test_a_full_battery_lends_and_the_sun_pays_it_back() -> None:
     print("test_a_full_battery_lends_and_the_sun_pays_it_back: ok")
 
 
+def test_the_bonus_tier_lends_too() -> None:
+    """Car at its normal limit, shed battery full, forecast below the car's smallest draw: with a lending
+    band the bonus still arms (weak sun is what the band is for) unless the sun cannot pay it back; without
+    one it waits for a forecast that carries the car."""
+    real = (charger.forecast.expected_watts, charger.forecast.surplus_wh)
+    try:
+        charger.forecast.expected_watts = lambda now=None: LEAST - 50.0
+        full = plant(0, 0, soc=100)
+
+        def armed(cfg: dict) -> bool:
+            nonlocal full
+            c = controller(car_soc=70, car_limit=70, car_ready=False, car_note="complete, 70% of 70%")
+            d = c.update_bonus(NOON, full, charger.policy_settings(cfg, c.state, c.config))
+            return d is not None and d.action == "limit" and d.limit == cfg["bonus_car_limit"]
+
+        assert armed(user(battery_min_soc=100, excess_lend_percent=5))
+        full = plant(0, 0, soc=99)  # "starts when the shed battery reaches 100" is met at 99 as well
+        assert armed(user(battery_min_soc=100, excess_lend_percent=5))
+        full = plant(0, 0, soc=98)
+        assert not armed(user(battery_min_soc=100, excess_lend_percent=5))
+        full = plant(0, 0, soc=100)
+        assert not armed(user(battery_min_soc=100, excess_lend_percent=0))
+        charger.forecast.surplus_wh = lambda base, now=None: 100.0
+        assert not armed(user(battery_min_soc=100, excess_lend_percent=5))
+        # In the bonus tier the band lends as well, and the bonus floor still ends the bonus.
+        charger.forecast.surplus_wh = real[1]
+        cfg = user(battery_min_soc=100, excess_lend_percent=5)
+        st = state(charging=True, amps=5, bonus=True, **{**BUSY, "car_soc": 72, "car_note": "charging, 72% of 80%"})
+        d = charger.decide(sun(300, 5, soc=97), st, CONFIG, cfg, deque(), NOON)
+        assert d.action == "hold" and d.tag == "hold5" and "bonus" in d.reason and "lending to 95%" in d.reason, d
+    finally:
+        charger.forecast.expected_watts, charger.forecast.surplus_wh = real
+    print("test_the_bonus_tier_lends_too: ok")
+
+
 def test_the_loop_reports_it() -> None:
     """A whole loop with the switch on: the page gets the policy's name and the watts in force, and the
     saved settings stay the user's own."""
@@ -302,6 +343,7 @@ if __name__ == "__main__":
     test_a_session_ends_when_the_sun_no_longer_covers_the_car()
     test_a_trial_start_is_not_repeated_all_afternoon()
     test_a_full_battery_lends_and_the_sun_pays_it_back()
+    test_the_bonus_tier_lends_too()
     test_the_loop_reports_it()
     test_the_button()
     print("all excess sun only tests passed")

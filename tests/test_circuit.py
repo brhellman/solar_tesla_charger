@@ -172,21 +172,23 @@ def test_shed_pilot_undoes_a_plug_flag_but_not_a_panel_one() -> None:
     assert c.state.other_circuit
 
 
-def test_outlet_pilot_above_the_circuit_is_the_shed() -> None:
-    """2026-12-12: the shed's cable tells the car 32 A on a 24 A circuit. With outlet_pilot_amps 32 a
-    stopped car with that pilot is on the shed outlet, and a fast charge stays at the circuit's amps."""
-    c = controller(other_circuit="its plug allows 32 A, the shed circuit 12 A", car_max_amps=32)
-    c.config = c.config | {"tesla": {**c.config["tesla"], "outlet_pilot_amps": 32}}
-    c.settings = settings(max_amps=12)
+def test_a_switched_car_forgets_an_old_plug() -> None:
+    """2026-12-12: Mama became the car on the shed plug with a 32 A flag saved from a house plug on 11-09.
+    Stopped, she reported no pilot, so the flag stayed and she was left alone. A switch starts afresh."""
+    c = controller()
+    old = c.state.car_vin
+    c.state.others = {"OTHERVIN": {"other_circuit": "its plug allows 32 A, the shed circuit 12 A", "car_max_amps": 32,
+                                   "car_note": "stopped, 72% of 80%"}}
+    c.cars = [{**c.cars[0], "vin": old}, {**c.cars[0], "vin": "OTHERVIN", "name": "B"}]
     c.last_plant = plant(0, 0, soc=48, pv=0)
-    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=32), NOON)
-    assert not c.state.other_circuit and c.state.car_max_amps == 32, c.state.other_circuit
-    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=40), NOON + 1)
-    assert c.state.other_circuit, "a pilot above the outlet's is still another circuit"
-    # A stopped car may report no pilot: the remembered one is judged against the outlet's.
-    c.state.other_circuit, c.state.car_max_amps = "its plug allows 32 A, the shed circuit 12 A", 32
-    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=0), NOON + 1)
-    assert not c.state.other_circuit, c.state.other_circuit
+    c.switch_car("OTHERVIN", NOON, "it says stopped")
+    c.tesla.backend, c.tesla.wake, c.tesla.heartbeat = "ble", (lambda: None), (lambda: None)
+    c.tesla.apply = lambda d: c.sent.append((d.action, d.amps)) or "ok"
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=0), NOON)
+    assert not c.state.other_circuit and c.state.car_max_amps == 0, c.state.other_circuit
+    # A fast charge on the shed outlet never asks for more than max_amps, whatever pilot was reported.
+    c.state.car_max_amps = 32
+    c.settings = settings(max_amps=12)
     charger.FAST_PATH.write_text("fast\n")
     assert c.fast_charge(NOON + 2) and c.sent == [("start", 12)], c.sent
     charger.FAST_PATH.unlink()

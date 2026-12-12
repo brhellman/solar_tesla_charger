@@ -1100,6 +1100,10 @@ class Controller:
         if state.fast:
             self._end_fast("another car is on the plug")
         state.swap_car(vin)
+        # What this car last knew about a plug is from an earlier plug-in (2026-12-12: Mama came back with a
+        # 32 A house-plug flag from 11-09, and a stopped car reports no pilot to undo it). The probe has just
+        # found it fits the shed; the readings from here on say afresh where it is.
+        state.other_circuit, state.car_max_amps, state.car_volts, state.full_amps_done = "", 0, 0.0, False
         self.tesla = self._new_tesla(vin)
         state.last_error = ""
         self.history.clear()
@@ -1681,12 +1685,9 @@ class Controller:
                 log(f"car is on another circuit: {why}")
                 self.event("car", f"car is on another circuit: {why}", action="circuit", circuit=why)
             state.other_circuit = why
-        elif not why and state.other_circuit and (volts > 50 or ("plug allows" in state.other_circuit and (
-                max_amps or not self._plug_mismatch({"max_amps": state.car_max_amps})))):
+        elif not why and state.other_circuit and (volts > 50 or (max_amps and "plug allows" in state.other_circuit)):
             # Charging at shed volts, from a plug the shed allows: it is back on the inverter circuit. A flag
-            # that came from the plug's amps is also undone by a fresh pilot the shed allows, charging or not,
-            # or by the outlet's own pilot (outlet_pilot_amps) covering the one it came from: a stopped car
-            # may report no pilot at all, and the flag would stay until it was unplugged.
+            # that came from the plug's amps is also undone by a fresh pilot the shed allows, charging or not.
             log("car is back on the shed circuit")
             self.event("car", "car is back on the shed circuit", action="circuit", circuit="")
             state.other_circuit = ""
@@ -1699,9 +1700,7 @@ class Controller:
         shed_volts, circuit = float(tesla["charge_voltage"]), int(tesla["circuit_max_amps"])
         if volts > 50 and abs(volts - shed_volts) > 0.25 * shed_volts:
             return f"{volts:.0f} V, the shed circuit is {shed_volts:.0f} V"
-        # The cable at the shed may tell the car more than the wiring allows (a connector set for 32 A on
-        # a 24 A circuit, 2026-12-12): its pilot, outlet_pilot_amps, is what the shed outlet looks like.
-        if max_amps > max(circuit, int(tesla.get("outlet_pilot_amps") or 0)):
+        if max_amps > circuit:
             return f"its plug allows {max_amps} A, the shed circuit {circuit} A"
         return ""
 
@@ -2119,7 +2118,7 @@ class Controller:
                 return False
             decision = Decision("hold", state.amps, 0, "fast charge: waiting for the car to answer", "fast")
         elif not state.charging or state.amps != min(state.car_max_amps, int(settings["max_amps"])):
-            # Never more than the shed circuit: the outlet's pilot may promise more (outlet_pilot_amps).
+            # Never more than the shed's max amps, whatever pilot the car last reported.
             amps = min(state.car_max_amps, int(settings["max_amps"]))
             where = f"plug allows {amps} A" + (f" at {state.car_volts:.0f} V" if state.car_volts else "")
             where += f", until the shed battery is down to {floor}%" if floor else ", from the grid if needed, until full"

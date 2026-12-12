@@ -177,6 +177,9 @@ NUMERIC_SETTINGS: dict[str, tuple[float, float, float, str]] = {
     # Excess sun only: a full battery throttles the panels, so sun below the car's smallest draw is thrown away.
     # With a band the battery lends the car the difference from full down to 100 - band, and the sun pays it back.
     "excess_lend_percent": (5, 0, 50, "Excess sun only: a full shed battery may lend the car this much of its charge (%, 0 = none)"),
+    # A full battery hides the sun (the panels are throttled): once it has stayed full this long, try the car at
+    # its minimum amps whatever the forecast says. 0: try at once, but only when the forecast can carry the car.
+    "excess_full_minutes": (10, 0, 60, "Excess sun only: try the car once the shed battery has been full this long (min, 0 = when the forecast allows)"),
     # Bonus tier: when the shed battery is full, spare solar may take the car past its normal limit.
     "bonus_car_limit": (80, 50, 100, "Bonus: car charge limit (%)"),
     "bonus_shed_soc": (100, 50, 100, "Bonus: starts when the shed battery reaches (%)"),

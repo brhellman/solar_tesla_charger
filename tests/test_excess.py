@@ -30,7 +30,8 @@ def user(**over) -> dict:
     """The battery policy the switch sits on top of: reserve, with a battery that may give the car everything.
     No lending band unless a test asks for one."""
     return settings(**{"battery_mode": "reserve", "battery_min_soc": 40, "battery_stop_soc": 20, "battery_assist_watts": 6000,
-                       "bonus_assist_watts": 3000, "excess_only": True, "excess_lend_percent": 0, **over})
+                       "bonus_assist_watts": 3000, "excess_only": True, "excess_lend_percent": 0,
+                       "excess_full_minutes": 0, **over})
 
 
 def test_the_switch_is_a_setting_of_its_own() -> None:
@@ -69,6 +70,40 @@ def test_the_battery_does_not_run_the_car() -> None:
     finally:
         charger.forecast.expected_watts = real
     print("test_the_battery_does_not_run_the_car: ok")
+
+
+def test_a_battery_full_for_a_while_tries_the_car() -> None:
+    """2026-12-12 11:50: battery at 100 %, the panels throttled to the shed's own 86 W, the forecast 419 W:
+    no try, and the car took 1.5 kW minutes later. Full for excess_full_minutes, the car is tried at the
+    minimum amps whatever the forecast says; the back-off after a try that found no sun still holds."""
+    real = charger.forecast.expected_watts
+    try:
+        charger.forecast.expected_watts = lambda now=None: 419.0
+        cfg = user(battery_min_soc=100, excess_full_minutes=10)
+        st = state(car_soc=50, car_ready=True, car_note="stopped, 50% of 70%")
+        full = plant(0, 0, soc=100, pv=IDLE + OTHER)
+        d = charger.decide(full, st, CONFIG, cfg, deque(), NOON)
+        assert d.action == "hold" and "battery full 0 of 10 min" in d.reason, d
+        d = charger.decide(full, st, CONFIG, cfg, deque(), NOON + 300)
+        assert d.action == "hold" and "battery full 5 of 10 min" in d.reason, d
+        # A dip below full starts the count again.
+        charger.decide(plant(0, 0, soc=97, pv=IDLE + OTHER), st, CONFIG, cfg, deque(), NOON + 400)
+        d = charger.decide(full, st, CONFIG, cfg, deque(), NOON + 600)
+        assert d.action == "hold" and "battery full 0 of 10 min" in d.reason, d
+        d = charger.decide(full, st, CONFIG, cfg, deque(), NOON + 1200)
+        assert d.action == "start" and d.amps == 5 and "full battery hides the sun" in d.reason, d
+        # The try found no sun and was stopped: the next waits as before, full or not.
+        st.last_low_stop = NOON + 1200
+        d = charger.decide(full, st, CONFIG, cfg, deque(), NOON + 1800)
+        assert d.action == "hold" and "next one in" in d.reason, d
+        # Not at night: a battery full from the grid before sunrise is not sun.
+        charger.forecast.expected_watts = lambda now=None: 0.0
+        st = state(car_soc=50, car_ready=True, car_note="stopped, 50% of 70%", full_since=NOON - 3600)
+        d = charger.decide(plant(0, 0, soc=100, pv=0), st, CONFIG, cfg, deque(), NOON)
+        assert d.action != "start" and not st.full_since, d
+    finally:
+        charger.forecast.expected_watts = real
+    print("test_a_battery_full_for_a_while_tries_the_car: ok")
 
 
 def test_the_amps_follow_the_surplus() -> None:
@@ -342,6 +377,7 @@ if __name__ == "__main__":
     test_the_amps_follow_the_surplus()
     test_a_session_ends_when_the_sun_no_longer_covers_the_car()
     test_a_trial_start_is_not_repeated_all_afternoon()
+    test_a_battery_full_for_a_while_tries_the_car()
     test_a_full_battery_lends_and_the_sun_pays_it_back()
     test_the_bonus_tier_lends_too()
     test_the_loop_reports_it()

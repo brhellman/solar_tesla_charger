@@ -203,6 +203,7 @@ class ControllerState:
     low_since: float = 0.0  # the surplus has been below keep_watts since then while charging (a cloud)
     last_low_stop: float = 0.0  # when a session was last stopped for lack of sun (excess sun only: a trial start waits a while)
     low_stops: int = 0  # short sessions in a row that ended that way: each doubles the wait
+    full_since: float = 0.0  # the shed battery has been full (panels throttled) with the sun up since then
     away_idle_since: float = 0.0  # the car is away and nothing car-sized has drawn since then while we think it charges
     # The car is plugged in somewhere other than the inverter-fed circuit (a house circuit): the
     # solar policy leaves it alone. Set from what the car reports, cleared when it is unplugged.
@@ -883,6 +884,11 @@ def decide(
         if state.charging:
             return Decision("stop", 0, 0, "no fresh inverter data, stopping blind", "no_data", urgent=True)
         return Decision("hold", 0, 0, "no fresh inverter data", "no_data")
+    # How long the battery has been full with the sun up (excess_full_minutes), kept up before any early return.
+    if plant.battery_soc is not None and plant.battery_soc >= FULL_BATTERY_SOC and sun_up(plant, config, settings, now):
+        state.full_since = state.full_since or now
+    else:
+        state.full_since = 0.0
 
     hard = hard_stop_reason(plant, config)
     if hard:
@@ -949,14 +955,20 @@ def decide(
         # all afternoon). Without a lending band it also needs a forecast that can carry the car's smallest
         # draw. With one the battery is meant to help, so the question is whether the sun will pay it back:
         # the forecast must leave enough above the shed's own draw for the rest of the day.
+        # excess_full_minutes (2026-12-12): a battery that has stayed full that long is the evidence itself, so
+        # the try waits for that and not for the forecast (it said 419 W while the throttled panels had 1.5 kW).
         band = float(settings.get("excess_lend_percent") or 0)
+        need = float(settings.get("excess_full_minutes") or 0) * 60
+        held = now - state.full_since if state.full_since else 0.0
         expected = forecast.expected_watts(now)
         retry = min(EXCESS_TRIAL_RETRY_MAX_SECONDS, EXCESS_TRIAL_RETRY_SECONDS * 2 ** max(0, state.low_stops - 1))
         wait = state.last_low_stop + retry - now if state.last_low_stop else 0.0
         unpaid = lend_blocker(plant, config, settings, pv_surplus, now) if band > 0 else ""
         if unpaid:
             trial, reason = "", reason + f" | no trial start: {unpaid}"
-        elif band <= 0 and expected is not None and expected < settings["start_watts"]:
+        elif need and held < need:
+            trial, reason = "", reason + f" | no trial start yet: battery full {held / 60:.0f} of {need / 60:.0f} min"
+        elif not need and band <= 0 and expected is not None and expected < settings["start_watts"]:
             trial, reason = "", reason + f" | no trial start: forecast {expected:.0f} W is below the car's minimum {settings['start_watts']:.0f} W"
         elif wait > 0:
             trial, reason = "", reason + f" | no trial start: too little sun at the last try, next one in {math.ceil(wait / 60)} min"
@@ -1526,7 +1538,7 @@ class Controller:
         if probe.car_soc is not None and probe.car_soc >= car_limit(probe, self.settings):
             return False
         probe.car_ready, probe.charging, probe.amps = True, False, 0
-        probe.last_low_stop, probe.low_stops = state.last_low_stop, state.low_stops
+        probe.last_low_stop, probe.low_stops, probe.full_since = state.last_low_stop, state.low_stops, state.full_since
         return decide(plant, probe, self.config, self.settings, deque(), now).tag in {"start", "cooldown"}
 
     def refresh_car(self, now: float) -> bool:

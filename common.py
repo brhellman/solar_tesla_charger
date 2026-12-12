@@ -443,6 +443,7 @@ CONFIG_FIELDS: list[tuple[str, tuple[str, ...], str, str, dict[str, Any]]] = [
     ("Site and hardware", ("site", "forecast"), "bool", "Solar forecast from forecast.solar (sends the shed's coordinates and array there once an hour)", {}),
     ("Site and hardware", ("tesla", "charge_voltage"), "number", "Car circuit voltage (V)", {"min": 100, "max": 250}),
     ("Site and hardware", ("tesla", "circuit_max_amps"), "int", "Circuit amp limit, from the wiring (A)", {"min": 5, "max": 48}),
+    ("Site and hardware", ("tesla", "outlet_pilot_amps"), "int", "Amps the shed outlet's cable tells the car, if more than the circuit limit (A; 0 = the same)", {"min": 0, "max": 80, "default": 0}),
     ("Site and hardware", ("batteries", "count"), "int", "Number of batteries", {"min": 1, "max": 32}),
     ("Site and hardware", ("batteries", "amp_hours_each"), "number", "Amp-hours per battery (Ah)", {"min": 5, "max": 1000}),
     ("Site and hardware", ("batteries", "nominal_volts"), "number", "Battery bank nominal volts (51.2 for 16S LiFePO4)", {"min": 44, "max": 60}),

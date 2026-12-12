@@ -172,6 +172,26 @@ def test_shed_pilot_undoes_a_plug_flag_but_not_a_panel_one() -> None:
     assert c.state.other_circuit
 
 
+def test_outlet_pilot_above_the_circuit_is_the_shed() -> None:
+    """2026-12-12: the shed's cable tells the car 32 A on a 24 A circuit. With outlet_pilot_amps 32 a
+    stopped car with that pilot is on the shed outlet, and a fast charge stays at the circuit's amps."""
+    c = controller(other_circuit="its plug allows 32 A, the shed circuit 12 A", car_max_amps=32)
+    c.config = c.config | {"tesla": {**c.config["tesla"], "outlet_pilot_amps": 32}}
+    c.settings = settings(max_amps=12)
+    c.last_plant = plant(0, 0, soc=48, pv=0)
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=32), NOON)
+    assert not c.state.other_circuit and c.state.car_max_amps == 32, c.state.other_circuit
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=40), NOON + 1)
+    assert c.state.other_circuit, "a pilot above the outlet's is still another circuit"
+    # A stopped car may report no pilot: the remembered one is judged against the outlet's.
+    c.state.other_circuit, c.state.car_max_amps = "its plug allows 32 A, the shed circuit 12 A", 32
+    c._apply_snapshot(snap("Stopped", amps=0, volts=2, pilot=0), NOON + 1)
+    assert not c.state.other_circuit, c.state.other_circuit
+    charger.FAST_PATH.write_text("fast\n")
+    assert c.fast_charge(NOON + 2) and c.sent == [("start", 12)], c.sent
+    charger.FAST_PATH.unlink()
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
